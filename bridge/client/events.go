@@ -130,7 +130,6 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 
 // processMessage stores a single incoming (or outgoing) message.
 func (c *Client) processMessage(evt *events.Message) {
-	receivedAt := time.Now().UTC()
 	chatJID := evt.Info.Chat.String()
 	sender := evt.Info.Sender.String()
 	senderName := evt.Info.PushName
@@ -185,10 +184,9 @@ func (c *Client) processMessage(evt *events.Message) {
 		QuotedParticipant: quotedParticipant,
 	}
 
-	// Origin policy alone cannot establish newness: insertion and event creation
-	// must commit together. History keeps the non-notifying legacy wrapper.
+	// Bound queue waiting and SQL execution for live message capture.
 	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 10*time.Second)
-	result, err := c.Store.SaveMessage(writeCtx, msg, c.notifications.candidate(evt, receivedAt))
+	result, err := c.Store.SaveMessage(writeCtx, msg)
 	cancelWrite()
 	if err != nil {
 		c.log.Warn("message persistence failed", "class", "store_failed")

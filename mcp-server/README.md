@@ -131,7 +131,7 @@ Add this to `~/.claude/claude_desktop_config.json`:
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `get_message` | `chat_jid`, `message_id` | Retrieve one exact message using its actual source chat JID (`chat_jid`) plus exact message ID (`message_id`); the canonical chat JID selects the conversation/session and is not a substitute storage key |
+| `get_message` | `chat_jid`, `message_id` | Retrieve one exact message using its actual source chat JID (`chat_jid`) plus exact message ID (`message_id`) |
 | `send_message` | `to`, `text`, `quoted_message_id?`, `quoted_participant?`, `mentions?` | Send a plain-text message to an individual contact; supports optional `mentions` list for @-mentions |
 | `check_new_messages` | `since` (Unix ms), `limit?` (1-500, default 100), `chat_jid?` | Poll for new messages since a Unix millisecond timestamp; optionally restrict to a single chat |
 | `get_messages` | `jid`, `limit?` (default 20, max 500) | Retrieve recent messages from a specific chat (individual or group), newest first |
@@ -143,7 +143,7 @@ Add this to `~/.claude/claude_desktop_config.json`:
 | `revoke_message` | `chat_jid`, `message_id`, `sender?` | Revoke (delete for everyone) a message; supply `sender` only when an admin revokes another member's message |
 | `check_triggers` | `jids`, `mention_jid?`, `sender_jids?`, `limit?` (default 100), `dry_run?` (default False) | Batched multi-chat check using per-chat server-side watermarks; advances each watermark unless `dry_run` |
 
-Bare-metal `whatsapp-mcp-server.service` still reads `~/.config/whatsapp-bridge/env` together with the bridge, embedder, transcriber, and dashboard units. Treat that file as transitional shared compatibility configuration until a later dedicated-file migration; relay `BRIDGE_NOTIFY_*` and shared notification authentication/admission keys remain in their dedicated files rather than this compatibility file.
+Bare-metal `whatsapp-mcp-server.service` reads `~/.config/whatsapp-bridge/env`, which is also used by the bridge, embedder, transcriber, and dashboard units.
 
 ### Contact Tools (2 tools)
 

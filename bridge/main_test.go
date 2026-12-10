@@ -21,7 +21,7 @@ func TestCleanupEveryAcquiredResourceSubset(t *testing.T) {
 		want                 []string
 	}{
 		{"client startup failure", false, false, false, []string{"store"}},
-		{"sender startup failure", true, false, true, []string{"connect", "http", "client", "store"}},
+		{"HTTP acquired before worker startup", true, false, true, []string{"connect", "http", "client", "store"}},
 		{"connection failure signal or HTTP exit", true, true, true, []string{"connect", "http", "worker", "client", "store"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

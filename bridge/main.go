@@ -33,7 +33,6 @@ import (
 	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/config"
 	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/embed"
 	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/mediaretry"
-	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/notify"
 	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/store"
 )
 
@@ -166,16 +165,12 @@ func run() int {
 	}
 	defer resources.run()
 
-	options := []client.Option{client.WithManagedMode(cfg.Managed)}
-	if cfg.Notifications.Enabled {
-		options = append(options, client.WithIncomingNotifications(cfg.Notifications.ChatAllowlist, cfg.Notifications.MaxAge))
-	}
 	waClient, err := client.NewClient(
 		cfg.DatabaseURL,
 		cfg.DataDir,
 		st,
 		log.With("component", "client"),
-		options...,
+		client.WithManagedMode(cfg.Managed),
 	)
 	if err != nil {
 		if cfg.Managed {
@@ -223,31 +218,13 @@ func run() int {
 	connectCtx, connectCancel := context.WithCancel(context.Background())
 	resources.cancelConnect = connectCancel
 
-	var sender *notify.Sender
-	if cfg.Notifications.Enabled {
-		sender, err = notify.NewSender(cfg.Notifications)
-		if err != nil {
-			log.Error("notification initialization failed", "class", "configuration_invalid")
-			return 1
-		}
-	}
-	notifyCtx, notifyCancel := context.WithCancel(context.Background())
-	var notifyWG sync.WaitGroup
-	notifyWorker := notify.NewWorker(st, cfg.Notifications, sender, log.With("component", "notify"))
-	notifyWG.Add(1)
-	go func() { defer notifyWG.Done(); notifyWorker.Run(notifyCtx) }()
 	var mediaRetryCancel context.CancelFunc
 	var mediaRetryWG sync.WaitGroup
 	resources.stopWorkers = func() {
-		notifyCancel()
 		if mediaRetryCancel != nil {
 			mediaRetryCancel()
 		}
-		notifyWG.Wait()
 		mediaRetryWG.Wait()
-		if sender != nil {
-			sender.Close()
-		}
 	}
 
 	connectErrCh := make(chan error, 1)

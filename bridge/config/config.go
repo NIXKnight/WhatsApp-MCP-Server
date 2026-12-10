@@ -40,8 +40,6 @@ const (
 
 // Config holds all runtime configuration for the bridge.
 type Config struct {
-	// Notifications controls the opt-in metadata-only incoming-message relay.
-	Notifications Notifications
 	// Managed selects the supervisor-managed, non-interactive lifecycle.
 	Managed bool
 	// Warnings contains sorted, deduplicated, value-free optional-setting warnings.
@@ -97,10 +95,6 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	notifications, err := loadNotifications(os.Getenv)
-	if err != nil {
-		return nil, err
-	}
 	addr := getEnv("BRIDGE_ADDR", "127.0.0.1:8080")
 	dataDir := getEnv("BRIDGE_DATA_DIR", "./data")
 	logLevelStr := getEnv("BRIDGE_LOG_LEVEL", "info")
@@ -127,7 +121,6 @@ func Load() (*Config, error) {
 
 	warnings := newWarningCollector()
 	cfg := &Config{
-		Notifications:            notifications,
 		Managed:                  managed,
 		Addr:                     addr,
 		DataDir:                  absDataDir,

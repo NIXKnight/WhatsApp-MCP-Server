@@ -30,11 +30,10 @@ bridge/whatsapp-bridge
 !/.env.example
 !/.env.template
 
-# Session controller build/test/runtime artifacts (package-lock.json is committed)
-/session-controller/dist/
-/session-controller/coverage/
-/session-controller/.vitest/
-/session-controller/node_modules/
-/session-controller/*.tsbuildinfo
-/session-controller/runtime/
-/session-controller/sessions/
+# Local dependency, test, and private runtime artifacts.
+node_modules/
+coverage/
+.vitest/
+*.tsbuildinfo
+runtime/
+sessions/

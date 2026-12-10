@@ -148,7 +148,6 @@ func TestLoadManagedAndWarningsIsOutputFree(t *testing.T) {
 	t.Setenv("BRIDGE_DATA_DIR", t.TempDir())
 	t.Setenv("BRIDGE_MANAGED", "true")
 	t.Setenv("BRIDGE_ADDR", "0.0.0.0:8080")
-	t.Setenv("BRIDGE_NOTIFY_ENABLED", "false")
 	t.Setenv("BRIDGE_LOG_STATUS_REQUESTS", "false")
 	t.Setenv("MEDIA_RETRY_ENABLED", "treu")
 	t.Setenv("MEDIA_RETRY_INTERVAL", "")

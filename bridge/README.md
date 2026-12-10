@@ -59,24 +59,14 @@ The Dockerfile is a multi-stage build: a `golang:1.26-alpine` builder compiles t
 | `MEDIA_MAX_DOWNLOAD_ATTEMPTS` | `3` | Max re-download attempts for one media row before it is flagged `download_permanently_failed`. |
 | `MEDIA_RETRY_BATCH_SIZE` | `10` | Maximum retry-eligible rows processed per cycle. |
 | `BRIDGE_MANAGED` | `false` | Exact lowercase `true`/`false`. Managed mode never emits a QR and returns reserved hold status 78 when pairing or a permanent reconnect action is required. |
-| `BRIDGE_NOTIFY_ENABLED` | `false` | Opt-in incoming metadata relay; no automatic WhatsApp actions. |
-| `BRIDGE_NOTIFY_URL` | (required when enabled) | Private HTTPS or literal-loopback HTTP `/webhooks/<route>` endpoint. |
-| `BRIDGE_NOTIFY_SECRET` | (required when enabled) | At least 32 bytes of operator-provided HMAC key material; byte-counted, never generated or stored in the outbox. |
-| `BRIDGE_NOTIFY_GROUP_ALLOWLIST` | (required when enabled) | Exact comma-separated canonical numeric `@g.us` JIDs. |
-| `BRIDGE_NOTIFY_OPERATOR_JIDS` | (required when enabled) | Exact comma-separated operator PN/LID aliases sharing one private session. |
-| `BRIDGE_NOTIFY_TIMEOUT` | `5s` | Request deadline. |
-| `BRIDGE_NOTIFY_POLL_INTERVAL` | `1s` | Enabled dispatcher poll cadence. |
-| `BRIDGE_NOTIFY_MIN_INTERVAL` | `2s` | Minimum global attempt spacing. |
-| `BRIDGE_NOTIFY_BATCH_SIZE` | `20` | Sequential claims per cycle. |
-| `BRIDGE_NOTIFY_MAX_ATTEMPTS` | `10` | Committed claims before dead-lettering. |
-| `BRIDGE_NOTIFY_MAX_AGE` | `24h` | Expiry from original receipt, frozen per event. |
-| `BRIDGE_NOTIFY_RETENTION` | `7d` | Retention after terminal transition. |
 
-Managed systemd bridge runs read transitional shared compatibility `~/.config/whatsapp-bridge/env` (the exact 30-name current-consumer union: `DATABASE_URL`, `PG_DSN`, `BRIDGE_ADDR`, `BRIDGE_DATA_DIR`, `BRIDGE_LOG_LEVEL`, `BRIDGE_LOG_STATUS_REQUESTS`, `EMBEDDER_URL`, `ANALYZER_URL`, `MEDIA_RETRY_ENABLED`, `MEDIA_RETRY_INTERVAL`, `MEDIA_MAX_DOWNLOAD_ATTEMPTS`, `MEDIA_RETRY_BATCH_SIZE`, `BRIDGE_URL`, `LOG_LEVEL`, `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, `WORKSPACE_DIR`, `WORKSPACE_HOST_PATH`, `EMBEDDING_MODEL`, `EMBED_BATCH_SIZE`, `EMBED_POLL_INTERVAL`, `EMBED_HTTP_ADDR`, `WHISPER_URL`, `TRANSCRIBE_BATCH_SIZE`, `TRANSCRIBE_POLL_INTERVAL`, `ANALYZER_HTTP_ADDR`, `DASHBOARD_HOST`, `DASHBOARD_PORT`, and `CONFIG_PATH`), bridge-only `~/.config/whatsapp-bridge/relay.env`, then shared authentication/admission `~/.config/whatsapp-notifications/env`. The shared compatibility file remains transitional until a later dedicated-file migration. The bridge unit retains all three files but launches with exact `ExecStart=/usr/bin/env BRIDGE_ADDR=127.0.0.1:8080 BRIDGE_LOG_LEVEL=info %h/.local/bin/whatsapp-bridge`, so the command-local assignments make loopback/info authoritative despite `EnvironmentFile=` taking precedence over `Environment=` regardless of directive order; the controller reads only the shared notification file plus its controller-only file, applies `UnsetEnvironment=DATABASE_URL`, and never receives the database DSN. `relay.env` exclusively owns `BRIDGE_NOTIFY_ENABLED`, `BRIDGE_NOTIFY_URL`, and optional documented delivery tuning; the shared file exclusively owns secret/group/operator values. Installer-managed directories/files are `0700`/`0600`, reject symlink/non-directory and symlink/non-regular paths, preserve content, and never print values. Initial/repair pairing is private foreground only with `BRIDGE_MANAGED=false BRIDGE_LOG_LEVEL=info`, never `debug`; Compose first starts PostgreSQL, Redis, and the controller namespace with delivery disabled, then uses attached `docker compose run --rm --no-deps -e BRIDGE_MANAGED=false -e BRIDGE_NOTIFY_ENABLED=false -e BRIDGE_LOG_LEVEL=info bridge`, requires that command-local notification disablement to override conflicting `.env`, retains all volumes, and starts the managed bridge afterward. QR output is temporary authentication material and must never enter shared logs/captures. Managed mode never generates a QR and selects discard-only SQL-store/migration, WhatsMeow, and `waLogAdapter` dependency logging before construction; details are neither buffered nor replayed. The separate application event path remains authoritative: managed mode calls the terminal handler first and emits exactly one fixed `permanent_disconnect` only for its winner, with reason/message/code/expire values absent; foreground emits its current event-specific detailed permanent records in their exact order before calling the handler. Accepted Connected/QR success restores retry count before channel publication/logging, and foreground retains exact `QR code scanned successfully` only after accepted QR handling; managed mode never enters QR. Managed unpaired startup emits only fixed `bridge_managed_unpaired`; it, an active cooldown, wrapped QR timeout, wrapped startup permanent disconnect, and one-shot post-connect permanent disconnect return exported `BridgeHoldExit=78` with application fixed classes only. Foreground dependency logs and QR remain unchanged; ordinary cancellation/failures return 1 and actual signals return 0. Status 78 is reserved for application holds and does not collide with Go runtime's panic-like status 2. Compose uses the signal-forwarding bridge entrypoint to map child `BridgeHoldExit=78` to container 0 only when `BRIDGE_MANAGED` is exact `true`; exact `false` or unset preserves child 78 so the documented foreground `docker compose run` reports timeout/hold failure. Child 2 and every other status remain preserved after signal-interrupted waits settle.
+Managed systemd bridge runs read the transitional shared compatibility file `~/.config/whatsapp-bridge/env`. The bridge launches with exact `ExecStart=/usr/bin/env BRIDGE_ADDR=127.0.0.1:8080 BRIDGE_LOG_LEVEL=info %h/.local/bin/whatsapp-bridge`, making loopback/info authoritative over the environment file. Installer-managed directories/files are `0700`/`0600`, reject symlink/non-directory and symlink/non-regular paths, preserve content, and never print values.
 
-See [Hermes notifications](../docs/hermes-notifications.md) for exact bounds,
-privacy limitations, disabled cleanup, required receiver permission verification,
-and separately approved backlog/migration operations. Deployment stays **PAUSED**.
+Initial/repair pairing is private foreground only with `BRIDGE_MANAGED=false BRIDGE_LOG_LEVEL=info`, never `debug`. For Compose, start PostgreSQL first, then use attached `docker compose run --rm --no-deps -e BRIDGE_MANAGED=false -e BRIDGE_LOG_LEVEL=info bridge`, retain all database/auth/media volumes, and start the managed bridge afterward. Stop any other bridge instance before foreground pairing. QR output is temporary authentication material and must never enter shared logs/captures.
+
+Managed mode never generates a QR and selects discard-only SQL-store/migration, WhatsMeow, and `waLogAdapter` dependency logging before construction; details are neither buffered nor replayed. The separate application event path remains authoritative: managed mode calls the terminal handler first and emits exactly one fixed `permanent_disconnect` only for its winner, with reason/message/code/expire values absent; foreground emits its current event-specific detailed permanent records in their exact order before calling the handler. Accepted Connected/QR success restores retry count before channel publication/logging, and foreground retains exact `QR code scanned successfully` only after accepted QR handling; managed mode never enters QR.
+
+Managed unpaired startup emits only fixed `bridge_managed_unpaired`; it, an active cooldown, wrapped QR timeout, wrapped startup permanent disconnect, and one-shot post-connect permanent disconnect return exported `BridgeHoldExit=78` with application fixed classes only. Foreground dependency logs and QR remain unchanged; ordinary cancellation/failures return 1 and actual signals return 0. Status 78 is reserved for application holds and does not collide with Go runtime's panic-like status 2. Compose uses the signal-forwarding bridge entrypoint to map child `BridgeHoldExit=78` to container 0 only when `BRIDGE_MANAGED` is exact `true`; exact `false` or unset preserves child 78 so the documented foreground `docker compose run` reports timeout/hold failure. Child 2 and every other status remain preserved after signal-interrupted waits settle.
 
 The embedder timeout (2s) and analyzer timeout (180s) are compiled-in constants, not environment variables.
 
@@ -168,24 +158,24 @@ PostgreSQL is the single source of truth. The bridge opens one `pgx` pool (`stdl
 
 Schema is **bridge-owned**: only `bridge/migrations/` creates or alters tables, applied at startup with [golang-migrate](https://github.com/golang-migrate/migrate) (embedded via `iofs`). There are **12 migration pairs** through `000013`: `000001` and `000003`–`000013` (no `000002`). Never edit a committed migration; add the next numbered pair.
 
-Key tables and the materialized view:
+Active tables and the materialized view:
 
 | Object | Purpose |
 |--------|---------|
 | `chats` | Chat metadata: JID, name, group flag, unread count, optional `topic_embedding vector(384)`. |
 | `contacts` | Contact name / notify / phone, optional `name_embedding vector(384)`. |
-| `messages` | All messages, with generated `content_fts`, an embedder watermark, and durable exact-match `is_bridge_origin` classification that updates never clear. |
+| `messages` | All messages, with generated `content_fts` and an embedder watermark. |
 | `messages_media` | Media metadata: URL, keys, local path, `download_attempts`, `download_permanently_failed`, and `transcription` / `transcription_lang`. |
 | `message_embeddings` | One `embedding vector(384)` row per message (dimension fixed by the `EmbeddingDim = 384` constant and migration `000006`). |
 | `links` | URL/link index extracted from message content by `bridge/indexer/`. |
 | `telemetry_daily` | Daily rolling counters (sent, received, media, links). |
 | `telemetry_tool_calls` | Per-tool-call rows: `tool_name`, `duration_ms`, `success`, `error`. |
 | `watermarks` | Per-chat `last_seen` cursor backing the `check_triggers` batch endpoint. |
-| `notification_outbox` | Optional metadata-only event/retry state; committed atomically with its eligible live event, including when history inserted the message row first. No content, endpoint or authentication material. |
-| `bridge_outbound_origins` | Exact pre-send message/chat identities used to suppress bridge echoes; PN sends register both the requested PN and resolved LID before sending. |
 | `unread_summary` | Materialized view (migration `000004`) summarising unread chats; refreshed by the store. |
 
 There is **no `group_participants` table**; group participants are fetched live from whatsmeow when `GET /api/groups/{jid}` is called.
+
+Historical migrations `000011`–`000013` are retained unchanged for database compatibility, not active functionality. They create `notification_outbox`, `notification_chat_sequences`, `bridge_outbound_origins`, and `messages.is_bridge_origin`; these objects and any existing data remain inert, with no runtime reads, writes, delivery, or pruning. Fresh databases still receive this historical schema. No cleanup migration is added, and existing migration versions must not be deleted, rewritten, or forced to hide schema differences. Starting the bridge still applies pending application migrations and WhatsMeow device-store upgrades; do not use startup as a read-only database check. Any destructive schema/data cleanup requires separate explicit authorization.
 
 ## Enrichment, Search, and Background Work
 
@@ -202,28 +192,6 @@ The database is the only integration substrate — there is no message bus. Cros
 ### Media-retry worker (`bridge/mediaretry/`)
 
 A bounded background goroutine (gated by `MEDIA_RETRY_ENABLED`) re-downloads **requested-but-failed non-audio media**. Scope is requested-only: a row is eligible only after an on-demand download already failed (`download_attempts > 0` and not permanently failed); captured-but-never-requested media is left untouched. Re-downloading needs the live whatsmeow session, so the worker starts only after the connection is established. The poll interval (`MEDIA_RETRY_INTERVAL`) is itself the cross-cycle backoff — a transient 403/410 is usually a stale signed URL that a later download refreshes — so each eligible row is retried at most once per cycle (no tight in-loop retry). After `MEDIA_MAX_DOWNLOAD_ATTEMPTS` the row is flagged `download_permanently_failed`. It integrates purely through the database and issues no DDL.
-
-### Optional Hermes incoming relay (`bridge/notify/`)
-
-An independent single dispatcher leases committed outbox events, signs generic
-Hermes HMAC V2 POSTs, and records bounded retry/terminal state. It never sends
-from a whatsmeow callback or store transaction. The first eligible live remote
-or own event in an exact configured group/operator chat notifies even when a
-non-notifying history import inserted the message row first. History imports,
-bridge-origin echoes, edits, and already-notified duplicates do not. Exact
-bridge-origin evidence is classified durably on the message row before observed
-markers can be pruned. The controller classifies own events as manual, confirmed
-Pi-originated context-only, or unresolved/uncertain rather than excluding them
-universally. Receiver acceptance
-is not agent completion or exactly-once execution. Disabled mode creates no new
-events or HTTP sender; local expiry/pruning runs in bounded minute batches. This
-is the database-handoff pattern plus an optional outbound webhook, not a new
-message bus. Origin-marker retention is local conservative policy, not a claim
-about a WhatsApp delivery guarantee: unobserved uncertain sends are retained for
-90 days; observed tombstones are eligible after 7 days only when the message row
-already has durable bridge-origin classification. Both classes prune in bounded,
-index-supported, lock-skipping batches. Configuration and operational gates are
-in the linked guide.
 
 ### Telemetry
 
@@ -297,20 +265,11 @@ bridge/
 The bridge handles `SIGINT` and `SIGTERM` with an ordered shutdown:
 
 1. Stop accepting new HTTP requests and drain in-flight ones (15s deadline).
-2. Cancel and wait for notification and media-retry workers before any store close.
+2. Cancel and wait for the media-retry worker before any store close.
 3. Disconnect from WhatsApp and remove/drain callback ingress.
 4. Close the PostgreSQL store: admission closes, the writer drains queued writes, then the `pgx` pool is closed.
 
-A single cleanup path also covers startup errors and pre-connection signals.
-Migrations 012 and 013 are additive. Migration 013's new message column has a
-default and all older message SQL uses explicit column lists, so the column's
-presence alone does not break an old binary. Routine rollback disables
-notifications on a migration-aware binary; destructive down requires separate
-authorization and loses bridge-echo suppression evidence. For a 013 down
-migration, stop the current bridge, restore the old binary artifact while keeping
-it stopped, apply the down migration, and only then start the old binary. Never
-run the new binary after the column has been removed. The current inventory is
-12 pairs through `000013` (`000001` and `000003`–`000013`; no `000002`).
+A single cleanup path also covers startup errors and pre-connection signals. Historical migrations remain unchanged as described above; shutdown and restart do not clean up the retired schema or its data.
 
 If a shutdown signal arrives before the initial WhatsApp connection is established, the bridge tears down and exits immediately without writing a `BridgeHoldExit=78` cooldown marker.
 

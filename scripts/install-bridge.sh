@@ -18,10 +18,7 @@ INSTALL_BIN="${HOME}/.local/bin"
 BINARY_NAME="whatsapp-bridge"
 WORK_DIR="${HOME}/.local/share/whatsapp-bridge"
 BRIDGE_CONFIG="${HOME}/.config/whatsapp-bridge"
-NOTIFICATION_CONFIG="${HOME}/.config/whatsapp-notifications"
 ENV_FILE="${BRIDGE_CONFIG}/env"
-BRIDGE_RELAY_ENV="${BRIDGE_CONFIG}/relay.env"
-NOTIFICATION_ENV="${NOTIFICATION_CONFIG}/env"
 
 secure_dir() {
   local path="$1"
@@ -48,18 +45,12 @@ validate_env_keys() {
 }
 
 # Validate private configuration paths before reading or writing any of them.
-for directory in "${BRIDGE_CONFIG}" "${NOTIFICATION_CONFIG}"; do secure_dir "${directory}"; done
-for file in "${ENV_FILE}" "${BRIDGE_RELAY_ENV}" "${NOTIFICATION_ENV}"; do secure_file_or_absent "${file}"; done
+secure_dir "${BRIDGE_CONFIG}"
+secure_file_or_absent "${ENV_FILE}"
 
 BRIDGE_ENV_KEYS='DATABASE_URL PG_DSN BRIDGE_ADDR BRIDGE_DATA_DIR BRIDGE_LOG_LEVEL BRIDGE_LOG_STATUS_REQUESTS EMBEDDER_URL ANALYZER_URL MEDIA_RETRY_ENABLED MEDIA_RETRY_INTERVAL MEDIA_MAX_DOWNLOAD_ATTEMPTS MEDIA_RETRY_BATCH_SIZE BRIDGE_URL LOG_LEVEL MCP_TRANSPORT MCP_HOST MCP_PORT WORKSPACE_DIR WORKSPACE_HOST_PATH EMBEDDING_MODEL EMBED_BATCH_SIZE EMBED_POLL_INTERVAL EMBED_HTTP_ADDR WHISPER_URL TRANSCRIBE_BATCH_SIZE TRANSCRIBE_POLL_INTERVAL ANALYZER_HTTP_ADDR DASHBOARD_HOST DASHBOARD_PORT CONFIG_PATH'
-RELAY_ENV_KEYS='BRIDGE_NOTIFY_ENABLED BRIDGE_NOTIFY_URL BRIDGE_NOTIFY_TIMEOUT BRIDGE_NOTIFY_POLL_INTERVAL BRIDGE_NOTIFY_MIN_INTERVAL BRIDGE_NOTIFY_BATCH_SIZE BRIDGE_NOTIFY_MAX_ATTEMPTS BRIDGE_NOTIFY_MAX_AGE BRIDGE_NOTIFY_RETENTION'
-NOTIFICATION_ENV_KEYS='BRIDGE_NOTIFY_SECRET BRIDGE_NOTIFY_GROUP_ALLOWLIST BRIDGE_NOTIFY_OPERATOR_JIDS'
 validate_env_keys "${ENV_FILE}" "${BRIDGE_ENV_KEYS}"
-validate_env_keys "${BRIDGE_RELAY_ENV}" "${RELAY_ENV_KEYS}"
-validate_env_keys "${NOTIFICATION_ENV}" "${NOTIFICATION_ENV_KEYS}"
-for private_env in "${ENV_FILE}" "${BRIDGE_RELAY_ENV}" "${NOTIFICATION_ENV}"; do
-  [[ ! -e "${private_env}" ]] || chmod 0600 -- "${private_env}"
-done
+[[ ! -e "${ENV_FILE}" ]] || chmod 0600 -- "${ENV_FILE}"
 
 # -------------------------------------------------------------------
 # Build
@@ -109,33 +100,6 @@ else
   info 'Preserved compatibility environment; values were not printed'
 fi
 chmod 0600 -- "${ENV_FILE}"
-
-if [[ ! -e "${BRIDGE_RELAY_ENV}" ]]; then
-  cat >"${BRIDGE_RELAY_ENV}" <<'EOF'
-# Bridge-only relay activation and destination. Optional delivery tuning may
-# use only documented BRIDGE_NOTIFY_TIMEOUT/POLL_INTERVAL/MIN_INTERVAL/
-# BATCH_SIZE/MAX_ATTEMPTS/MAX_AGE/RETENTION keys in this file.
-BRIDGE_NOTIFY_ENABLED=
-BRIDGE_NOTIFY_URL=
-EOF
-  info 'Created bridge-only relay environment; values were not printed'
-else
-  info 'Preserved bridge-only relay environment; values were not printed'
-fi
-chmod 0600 -- "${BRIDGE_RELAY_ENV}"
-
-if [[ ! -e "${NOTIFICATION_ENV}" ]]; then
-  cat >"${NOTIFICATION_ENV}" <<'EOF'
-# Shared notification admission/authentication only. Supply values privately.
-BRIDGE_NOTIFY_SECRET=
-BRIDGE_NOTIFY_GROUP_ALLOWLIST=
-BRIDGE_NOTIFY_OPERATOR_JIDS=
-EOF
-  info 'Created dedicated notification environment; values were not printed'
-else
-  info 'Preserved dedicated notification environment; values were not printed'
-fi
-chmod 0600 -- "${NOTIFICATION_ENV}"
 
 info "install-bridge complete."
 info 'No service was enabled, started, restarted, stopped, or reloaded.'

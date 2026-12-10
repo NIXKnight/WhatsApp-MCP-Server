@@ -5,8 +5,8 @@ info() { echo -e "${GREEN}[setup-systemd]${NC} $*"; }
 warn() { echo -e "${YELLOW}[setup-systemd]${NC} $*"; }
 error() { echo -e "${RED}[setup-systemd]${NC} $*" >&2; }
 
-if [[ $# -ne 1 ]] || [[ ! "$1" =~ ^(bridge|mcp-server|session-controller|redis|embedder|transcriber|dashboard|whisper)$ ]]; then
-  error "Usage: $(basename "$0") <bridge|mcp-server|session-controller|redis|embedder|transcriber|dashboard|whisper>"
+if [[ $# -ne 1 ]] || [[ ! "$1" =~ ^(bridge|mcp-server|embedder|transcriber|dashboard|whisper)$ ]]; then
+  error "Usage: $(basename "$0") <bridge|mcp-server|embedder|transcriber|dashboard|whisper>"
   exit 1
 fi
 COMPONENT="$1"
@@ -20,23 +20,8 @@ resolve_executable() {
   [[ -x "${value}" ]] || { error "Not executable: ${name}"; exit 1; }
   printf '%s\n' "${value}"
 }
-version_at_least_7_2() {
-  local major minor
-  IFS=. read -r major minor _ <<<"$1"
-  [[ "${major}" =~ ^[0-9]+$ && "${minor}" =~ ^[0-9]+$ ]] && (( major > 7 || major == 7 && minor >= 2 ))
-}
-NODE_BIN="$(resolve_executable node)"
-REDIS_SERVER_BIN="$(resolve_executable redis-server)"
-REDIS_CLI_BIN="$(resolve_executable redis-cli)"
-RSYNC_BIN="$(resolve_executable rsync)"
 SYSTEMCTL_BIN="$(resolve_executable systemctl)"
 SYSTEMD_ANALYZE_BIN="$(resolve_executable systemd-analyze)"
-node_version="$("${NODE_BIN}" --version)"
-[[ "${node_version}" == "v22.19.0" || "${node_version}" == "v24.12.0" ]] || { error 'Exact Node v22.19.0 or v24.12.0 is required'; exit 1; }
-redis_version="$("${REDIS_SERVER_BIN}" --version | sed -nE 's/.*v=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')"
-version_at_least_7_2 "${redis_version}" || { error 'Redis >=7.2 is required'; exit 1; }
-"${REDIS_CLI_BIN}" --version >/dev/null
-"${RSYNC_BIN}" --version >/dev/null
 "${SYSTEMCTL_BIN}" --version >/dev/null
 "${SYSTEMD_ANALYZE_BIN}" --version >/dev/null
 [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]] || { error 'A user systemd runtime directory is required'; exit 1; }
@@ -44,9 +29,7 @@ version_at_least_7_2 "${redis_version}" || { error 'Redis >=7.2 is required'; ex
 bridge_unit() { cat <<'EOF'
 [Unit]
 Description=WhatsApp Bridge
-Wants=whatsapp-session-controller.service
-Requires=whatsapp-session-redis.service
-After=network.target postgresql.service whatsapp-session-redis.service whatsapp-session-controller.service
+After=network.target postgresql.service
 
 [Service]
 Type=simple
@@ -57,59 +40,11 @@ Environment=BRIDGE_MANAGED=true
 Environment=EMBEDDER_URL=http://127.0.0.1:8000
 Environment=ANALYZER_URL=http://127.0.0.1:8500
 EnvironmentFile=%h/.config/whatsapp-bridge/env
-EnvironmentFile=%h/.config/whatsapp-bridge/relay.env
-EnvironmentFile=%h/.config/whatsapp-notifications/env
 Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=5
 StandardOutput=null
 StandardError=journal
-
-[Install]
-WantedBy=default.target
-EOF
-}
-redis_unit() { cat <<EOF
-[Unit]
-Description=WhatsApp Session Controller Redis
-After=network.target
-Before=whatsapp-session-controller.service
-
-[Service]
-Type=simple
-ExecStart=${REDIS_SERVER_BIN} %h/.config/whatsapp-session-controller/redis.conf --bind 127.0.0.1 ::1 --protected-mode yes
-ExecStop=${REDIS_CLI_BIN} -h 127.0.0.1 -p 6379 shutdown save
-Restart=on-failure
-RestartSec=5
-TimeoutStopSec=5min
-
-[Install]
-WantedBy=default.target
-EOF
-}
-controller_unit() {
-  cat <<EOF
-[Unit]
-Description=WhatsApp Persistent Session Controller
-Requires=whatsapp-session-redis.service
-After=network.target whatsapp-session-redis.service
-Before=whatsapp-bridge.service
-
-[Service]
-Type=simple
-UnsetEnvironment=DATABASE_URL
-ExecStart=${NODE_BIN} %h/.local/share/whatsapp-session-controller/current/dist/src/main.js
-WorkingDirectory=%h/.local/share/whatsapp-session-controller/current
-EnvironmentFile=%h/.config/whatsapp-notifications/env
-EnvironmentFile=%h/.config/whatsapp-session-controller/env
-Environment=MCP_TRANSPORT=stdio
-Environment=WORKSPACE_DIR=%h/workspace
-Environment=BRIDGE_URL=http://127.0.0.1:8080
-Environment=SESSION_CONTROLLER_BRIDGE_BASE_URL=http://127.0.0.1:8080
-Restart=on-failure
-RestartSec=5
-TimeoutStopSec=infinity
-KillMode=mixed
 
 [Install]
 WantedBy=default.target
@@ -207,8 +142,6 @@ EOF
 case "${COMPONENT}" in
   bridge) SERVICE_NAME=whatsapp-bridge; unit_content() { bridge_unit; } ;;
   mcp-server) SERVICE_NAME=whatsapp-mcp-server; unit_content() { mcp_server_unit; } ;;
-  session-controller) SERVICE_NAME=whatsapp-session-controller; unit_content() { controller_unit; } ;;
-  redis) SERVICE_NAME=whatsapp-session-redis; unit_content() { redis_unit; } ;;
   embedder) SERVICE_NAME=whatsapp-embedder; unit_content() { embedder_unit; } ;;
   transcriber) SERVICE_NAME=whatsapp-transcriber; unit_content() { transcriber_unit; } ;;
   dashboard) SERVICE_NAME=whatsapp-dashboard; unit_content() { dashboard_unit; } ;;
@@ -222,7 +155,7 @@ trap 'rm -f "${temporary}"; rm -rf "${verify_dir}"' EXIT
 unit_content >"${temporary}"
 chmod 0644 "${temporary}"
 cp "${temporary}" "${verify_dir}/${SERVICE_NAME}.service"
-for dependency in whatsapp-bridge whatsapp-mcp-server whatsapp-session-controller whatsapp-session-redis whatsapp-embedder whatsapp-transcriber whatsapp-dashboard whatsapp-whisper postgresql; do
+for dependency in whatsapp-bridge whatsapp-mcp-server whatsapp-embedder whatsapp-transcriber whatsapp-dashboard whatsapp-whisper postgresql; do
   [[ "${dependency}" == "${SERVICE_NAME}" ]] && continue
   printf '[Unit]\nDescription=Static verification stub\n[Service]\nType=oneshot\nExecStart=/bin/true\n' >"${verify_dir}/${dependency}.service"
 done
