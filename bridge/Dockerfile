@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # Build stage: compile the Go binary (pure Go, no CGO dependencies)
 # ---------------------------------------------------------------------------
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27.5-alpine3.25 AS builder
 
 WORKDIR /build
 
@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 go build -o whatsapp-bridge .
 # ---------------------------------------------------------------------------
 # Runtime stage: minimal Alpine image with only the compiled binary
 # ---------------------------------------------------------------------------
-FROM alpine:3.21
+FROM alpine:3.25.0
 
 RUN apk add --no-cache ca-certificates tzdata
 
