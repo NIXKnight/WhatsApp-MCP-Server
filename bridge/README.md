@@ -10,7 +10,7 @@ Security: the API has **no authentication** and must only be reachable on the lo
 
 ## Prerequisites
 
-- Go 1.26 or later.
+- Go 1.26 or later (module minimum; suggested toolchain: Go 1.27.5).
 - PostgreSQL 17 with the `pgvector` extension (the bridge runs its migrations automatically at startup).
 - A WhatsApp account with multi-device support enabled.
 
@@ -41,7 +41,7 @@ After the QR scan succeeds the bridge stays connected. Subsequent runs reconnect
 docker compose build bridge
 ```
 
-The Dockerfile is a multi-stage build: a `golang:1.26-alpine` builder compiles the binary with `CGO_ENABLED=0`, and the runtime stage is a minimal `alpine:3.21` image carrying only the static binary plus `ca-certificates` and `tzdata`.
+The Dockerfile is a multi-stage build: a `golang:1.27.5-alpine3.25` builder compiles the binary with `CGO_ENABLED=0`, and the runtime stage is a minimal `alpine:3.25.0` image carrying only the static binary plus `ca-certificates` and `tzdata`.
 
 ## Environment Variables
 

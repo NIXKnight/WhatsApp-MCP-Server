@@ -24,7 +24,6 @@ func NewServer(addr string, h *Handler, log *slog.Logger, logStatusRequests bool
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(newSlogMiddleware(log, logStatusRequests))
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
