@@ -4,8 +4,6 @@ import (
 	"database/sql"
 	"net/http"
 	"strconv"
-
-	"github.com/go-chi/chi/v5"
 )
 
 // ---- GET /api/contacts --------------------------------------------------
@@ -69,8 +67,8 @@ func (h *Handler) SimilarContacts(w http.ResponseWriter, r *http.Request) {
 
 // GetContact returns a single contact by JID.
 func (h *Handler) GetContact(w http.ResponseWriter, r *http.Request) {
-	jid := chi.URLParam(r, "jid")
-	if !jidRe.MatchString(jid) {
+	jid, err := extractRouteParam(r, "jid")
+	if err != nil || !jidRe.MatchString(jid) {
 		writeError(w, http.StatusBadRequest, "invalid JID format", "INVALID_JID")
 		return
 	}

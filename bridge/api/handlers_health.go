@@ -33,8 +33,19 @@ func statusResponse(state client.ConnectionState, wa liveWhatsAppState, uptime t
 
 // Status returns the connection state, uptime, and aggregate message counts.
 func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
-	msgCount, _ := h.store.CountMessages()
-	chatCount, _ := h.store.CountChats()
+	p, ok := h.requireOperation(w, r, OpIdentityRead)
+	if !ok {
+		return
+	}
+	if !requireAccountScope(w, p, h.currentAccountJID()) {
+		return
+	}
+
+	var msgCount, chatCount int64
+	if h.store != nil {
+		msgCount, _ = h.store.CountMessages()
+		chatCount, _ = h.store.CountChats()
+	}
 	state := client.StateDisconnected
 	if h.client != nil {
 		state = h.client.State()

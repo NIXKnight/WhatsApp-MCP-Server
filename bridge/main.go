@@ -165,6 +165,38 @@ func run() int {
 	}
 	defer resources.run()
 
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	quarantinedCount, err := st.QuarantineStalePendingSends(startupCtx)
+	if err != nil {
+		cancelStartup()
+		if cfg.Managed {
+			log.Error("bridge_store_init_failed")
+		} else {
+			log.Error("failed to quarantine stale pending sends", "err", err)
+		}
+		return 1
+	}
+	cursorSecret, err := st.EnsureCursorSecret(startupCtx, cfg.CursorSecret)
+	cancelStartup()
+	if err != nil {
+		if cfg.Managed {
+			log.Error("bridge_store_init_failed")
+		} else {
+			log.Error("failed to initialize cursor secret", "class", "store_failed")
+		}
+		return 1
+	}
+
+	authCfg, err := api.NewAuthConfig(cfg.ScopedClients)
+	if err != nil {
+		if cfg.Managed {
+			log.Error("bridge_auth_init_failed")
+		} else {
+			log.Error("failed to initialize scoped auth config", "err", err)
+		}
+		return 1
+	}
+
 	waClient, err := client.NewClient(
 		cfg.DatabaseURL,
 		cfg.DataDir,
@@ -200,16 +232,42 @@ func run() int {
 	if warning := config.NonLoopbackWarning(cfg.Addr); warning != "" {
 		log.Warn(warning)
 	}
-	log.Info("starting", "addr", cfg.Addr, "data_dir", cfg.DataDir)
+	if cfg.ScopedAddr != "" {
+		if warning := config.NonLoopbackWarningFor("BRIDGE_SCOPED_ADDR", cfg.ScopedAddr); warning != "" {
+			log.Warn(warning)
+		}
+	}
+	if quarantinedCount > 0 {
+		log.Warn("quarantined stale pending outbound sends from prior process", "count", quarantinedCount)
+	}
+	log.Info("starting", "addr", cfg.Addr, "scoped_addr", cfg.ScopedAddr, "data_dir", cfg.DataDir)
 
 	embedder := embed.New(cfg.EmbedderURL, cfg.EmbedderTimeout)
 	mediaAnalyzer := analyzer.New(cfg.AnalyzerURL, cfg.AnalyzerTimeout)
-	h := api.NewHandler(waClient, st, embedder, mediaAnalyzer, cfg.MediaMaxDownloadAttempts, log.With("component", "api"))
+	h := api.NewHandler(
+		waClient,
+		st,
+		embedder,
+		mediaAnalyzer,
+		cfg.MediaMaxDownloadAttempts,
+		log.With("component", "api"),
+		api.WithAuthConfig(authCfg),
+		api.WithRequireAuth(cfg.RequireAuth),
+		api.WithCursorSecret(cursorSecret),
+		api.WithConfiguredCursorSecret(cfg.CursorSecret),
+		api.WithEventRetentionDays(cfg.EventRetentionDays),
+	)
 	srv := api.NewServer(cfg.Addr, h, log.With("component", "http"), cfg.LogStatusRequests)
 	resources.stopHTTP = srv.Shutdown
 
-	srvErrCh := make(chan error, 1)
+	srvErrCh := make(chan error, 2)
 	go func() { srvErrCh <- srv.Start() }()
+
+	if cfg.ScopedAddr != "" {
+		scopedSrv := api.NewScopedServer(cfg.ScopedAddr, h, log.With("component", "http_scoped"), cfg.LogStatusRequests)
+		resources.stopScopedHTTP = scopedSrv.Shutdown
+		go func() { srvErrCh <- scopedSrv.Start() }()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -218,13 +276,13 @@ func run() int {
 	connectCtx, connectCancel := context.WithCancel(context.Background())
 	resources.cancelConnect = connectCancel
 
-	var mediaRetryCancel context.CancelFunc
-	var mediaRetryWG sync.WaitGroup
+	var workersCancel context.CancelFunc
+	var workersWG sync.WaitGroup
 	resources.stopWorkers = func() {
-		if mediaRetryCancel != nil {
-			mediaRetryCancel()
+		if workersCancel != nil {
+			workersCancel()
 		}
-		mediaRetryWG.Wait()
+		workersWG.Wait()
 	}
 
 	connectErrCh := make(chan error, 1)
@@ -265,9 +323,10 @@ func run() int {
 	clearCooldownMarker(cfg.DataDir)
 	log.Info("WhatsApp connection established")
 
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	workersCancel = cancelWorkers
+
 	if cfg.MediaRetryEnabled {
-		mrCtx, cancel := context.WithCancel(context.Background())
-		mediaRetryCancel = cancel
 		worker := mediaretry.New(
 			waClient,
 			st,
@@ -276,10 +335,20 @@ func run() int {
 			cfg.MediaRetryBatchSize,
 			log.With("component", "mediaretry"),
 		)
-		mediaRetryWG.Add(1)
-		go func() { defer mediaRetryWG.Done(); worker.Run(mrCtx) }()
+		workersWG.Add(1)
+		go func() { defer workersWG.Done(); worker.Run(workerCtx) }()
 	} else {
 		log.Info("media-retry worker disabled")
+	}
+
+	if cfg.EventRetentionDays > 0 {
+		retentionDays := cfg.EventRetentionDays
+		pruneLog := log.With("component", "event_prune")
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			runEventPruneLoop(workerCtx, st, retentionDays, pruneLog)
+		}()
 	}
 
 	err, signaled := waitForBridgeTerminal(sigCh, srvErrCh, waClient.PermanentDisconnects())
@@ -295,9 +364,43 @@ func run() int {
 	return finalizeBridgeExit(err, signaled, cfg.DataDir, writeCooldownMarker)
 }
 
+// runEventPruneLoop periodically removes bridge_events older than retentionDays
+// when explicitly opted in via BRIDGE_EVENT_RETENTION_DAYS > 0.
+func runEventPruneLoop(ctx context.Context, st *store.Store, retentionDays int, log *slog.Logger) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+
+	pruneOnce := func() {
+		cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
+		pCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		n, err := st.PruneEventsBefore(pCtx, cutoff)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Warn("event retention prune failed", "class", "store_failed")
+			}
+			return
+		}
+		if n > 0 {
+			log.Info("pruned expired bridge events", "count", n, "retention_days", retentionDays)
+		}
+	}
+
+	pruneOnce()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pruneOnce()
+		}
+	}
+}
+
 // bridgeCleanup is populated as resources are acquired and deferred once.
 type bridgeCleanup struct {
 	stopHTTP            func(context.Context) error
+	stopScopedHTTP      func(context.Context) error
 	cancelConnect       context.CancelFunc
 	stopWorkers         func()
 	disconnect          func()
@@ -319,6 +422,13 @@ func (r *bridgeCleanup) run() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := r.stopHTTP(ctx); err != nil && !r.diagnosticsSuppressed() {
 			r.log.Warn("HTTP shutdown incomplete", "class", "shutdown_failed")
+		}
+		cancel()
+	}
+	if r.stopScopedHTTP != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := r.stopScopedHTTP(ctx); err != nil && !r.diagnosticsSuppressed() {
+			r.log.Warn("scoped HTTP shutdown incomplete", "class", "shutdown_failed")
 		}
 		cancel()
 	}

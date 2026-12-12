@@ -2,7 +2,7 @@
 
 The database schema is owned by the bridge migrations (``bridge/migrations``).
 This worker is strictly a data plane: it never creates tables or alters columns.
-It reads/writes the bridge-owned ``messages_media`` table only.
+It reads ``messages`` for parent status and writes only ``messages_media``.
 
 Transcription backend:
   Audio is transcribed by a persistent whisper.cpp ``whisper-server`` reached
@@ -129,11 +129,7 @@ def connect(dsn: str) -> "psycopg2.extensions.connection":
 def fetch_untranscribed(pg_conn: "psycopg2.extensions.connection", batch_size: int) -> list[dict]:
     """Fetch audio rows that need transcription.
 
-    Skips rows whose download has permanently failed — those are expired
-    WhatsApp media that no number of retries will recover.
-
-    NOTE vs reference: the bridge schema has no ``is_revoked`` column, and the
-    re-download material column is ``url`` (not ``media_url``). Both are adapted.
+    Skip revoked messages and permanently failed downloads.
     """
     with pg_conn.cursor() as cur:
         cur.execute(
@@ -144,6 +140,7 @@ def fetch_untranscribed(pg_conn: "psycopg2.extensions.connection", batch_size: i
             FROM messages_media mm
             JOIN messages m ON m.id = mm.message_id AND m.chat_jid = mm.chat_jid
             WHERE mm.media_type = 'audio'
+              AND NOT m.is_revoked
               AND mm.transcribed_at IS NULL
               AND NOT mm.download_permanently_failed
             ORDER BY m.timestamp DESC
@@ -633,7 +630,16 @@ def update_transcription(
     lang: str | None = None,
 ) -> None:
     """Write the transcription back to messages_media."""
-    with pg_conn.cursor() as cur:
+    # psycopg2 >= 2.9 starts a transaction here even with autocommit enabled.
+    # Lock the parent first, in the same order as the bridge's revoke path.
+    with pg_conn, pg_conn.cursor() as cur:
+        cur.execute(
+            "SELECT is_revoked FROM messages WHERE id = %s AND chat_jid = %s FOR SHARE",
+            (msg_id, chat_jid),
+        )
+        parent = cur.fetchone()
+        if parent is None or parent[0]:
+            return
         cur.execute(
             """
             UPDATE messages_media
@@ -753,7 +759,6 @@ def run_loop(
                     # transcription_lang left NULL: the server auto-detects and
                     # does not report the detected language back to us.
                     update_transcription(pg_conn, msg_id, chat_jid, text)
-                    logger.info("transcribed %s: %s", msg_id, text[:80])
                     transcribed += 1
                 else:
                     # Empty text (silence / no speech) — stamp so it is not

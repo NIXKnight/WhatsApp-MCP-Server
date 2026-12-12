@@ -9,6 +9,7 @@ and guarantees uniform, drift-free telemetry coverage across all tools.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from whatsapp_mcp.bridge_client import BridgeClient
 
 logger = logging.getLogger(__name__)
+
+_TELEMETRY_TIMEOUT_S = 2.0
 
 
 class TelemetryMiddleware(Middleware):
@@ -88,8 +91,12 @@ class TelemetryMiddleware(Middleware):
             if fastmcp_ctx is None:
                 return
             bridge: BridgeClient = fastmcp_ctx.lifespan_context["bridge"]
-            # record_tool_call is itself fire-and-forget (never raises); awaiting
-            # it keeps telemetry deterministic without altering the tool result.
-            await bridge.record_tool_call(tool_name, duration_ms, success, error_msg)
+            # record_tool_call is itself fire-and-forget (never raises);
+            # bounding it with wait_for guarantees telemetry never stalls a
+            # polling loop even against a slow custom bridge.
+            await asyncio.wait_for(
+                bridge.record_tool_call(tool_name, duration_ms, success, error_msg),
+                timeout=_TELEMETRY_TIMEOUT_S,
+            )
         except Exception as exc:  # noqa: BLE001 — telemetry must never propagate.
             logger.debug("Telemetry hook for %s failed (ignored): %s", tool_name, exc)

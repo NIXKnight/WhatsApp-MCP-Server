@@ -1,6 +1,6 @@
 # WhatsApp MCP Server
 
-Python FastMCP server exposing 21 WhatsApp tools over the Model Context Protocol. Communicates with the Go WhatsApp bridge via REST HTTP, allowing Claude Code and Claude Desktop to send messages, check unread chats, react to / edit / revoke messages, search history, download and analyze media, and more.
+Python FastMCP server exposing 24 WhatsApp tools in the default `legacy` profile (plus opt-in `scoped-readonly` and `scoped-agent` profiles for polling clients). Communicates with the Go WhatsApp bridge via REST HTTP, allowing Claude Code and Claude Desktop to send messages, poll commit-ordered events, check unread chats, react to / edit / revoke messages, search history, download and analyze media, and more.
 
 ## Overview
 
@@ -39,6 +39,8 @@ python -m whatsapp_mcp.main
 
 ### Docker
 
+**Security:** `docker-compose.yml` publishes unauthenticated `legacy` MCP on `0.0.0.0:3000`. Leaving the bridge port unpublished does not make the MCP listener private. For unattended profiles, bind the host port to loopback (`127.0.0.1:3000:3000`), use `stdio`, or allow access only through authenticated ingress.
+
 When running via Docker Compose, the server uses SSE transport on port 3000:
 
 ```bash
@@ -71,11 +73,15 @@ Configure your MCP client:
 | `MCP_PORT` | `3000` | Port for the `sse` / `http` network transports. |
 | `WORKSPACE_DIR` | `/workspace` | Container workspace directory for media files. `download_media` saves into this directory. |
 | `WORKSPACE_HOST_PATH` | (none) | Host path prefix for automatic `send_media` path translation. |
+| `MCP_PROFILE` | `legacy` | `legacy` (24 tools + telemetry), `scoped-readonly` (5 read-only preview tools), or `scoped-agent` (8 tools; both send schemas require `quoted_message_id` and `idempotency_key` and enforce `strict_quote=True`). Neither scoped profile sends tool telemetry. |
+| `BRIDGE_AUTH_TOKEN` | (none) | Outbound bridge credential; required at startup for both scoped profiles. A token supplied in `legacy` still limits bridge access to the scoped principal. |
+
+**Shared principal:** `BRIDGE_AUTH_TOKEN` authenticates this server to the bridge, not incoming MCP clients. For unattended scoped profiles use `MCP_TRANSPORT=stdio`, bind only to loopback (`MCP_HOST=127.0.0.1`), or require authenticated ingress with no direct backend access.
 
 Example:
 
 ```bash
-BRIDGE_URL=http://192.168.1.100:8080 whatsapp-mcp
+MCP_TRANSPORT=stdio BRIDGE_URL=http://127.0.0.1:8080 whatsapp-mcp
 ```
 
 ### Claude Code Integration (.mcp.json)
@@ -125,16 +131,16 @@ Add this to `~/.claude/claude_desktop_config.json`:
 
 ## MCP Tools Reference
 
-21 tools across five modules (`src/whatsapp_mcp/tools/`). All tools communicate with the Go bridge and return JSON strings. Errors raise `RuntimeError` with descriptive messages.
+The `legacy` profile registers 24 tools across six modules (`src/whatsapp_mcp/tools/`); `scoped-readonly` registers 5 and `scoped-agent` registers 8. Results are generally JSON strings, but some legacy response formats use plain-text empty-result sentinels (see [Tool Returns Empty JSON](#tool-returns-empty-json)).
 
 ### Message Tools (11 tools)
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `get_message` | `chat_jid`, `message_id` | Retrieve one exact message using its actual source chat JID (`chat_jid`) plus exact message ID (`message_id`) |
-| `send_message` | `to`, `text`, `quoted_message_id?`, `quoted_participant?`, `mentions?` | Send a plain-text message to an individual contact; supports optional `mentions` list for @-mentions |
+| `get_message` | `message_id`, `chat_jid`, `include_metadata?` (default False) | Retrieve one exact message using its actual source chat JID (`chat_jid`) plus exact message ID (`message_id`); set `include_metadata=True` for `schema=v2` |
+| `send_message` | `to`, `text`, `quoted_message_id?`, `quoted_participant?`, `mentions?`, `idempotency_key?`, `strict_quote?`, `expected_quoted_revision?`, `include_metadata?` | Send a plain-text message to an individual contact; supports optional mentions, durable `idempotency_key`, `strict_quote`, and `schema=v2` receipts (`scoped-agent` requires `quoted_message_id` and `idempotency_key` and locks `strict_quote=True`) |
 | `check_new_messages` | `since` (Unix ms), `limit?` (1-500, default 100), `chat_jid?` | Poll for new messages since a Unix millisecond timestamp; optionally restrict to a single chat |
-| `get_messages` | `jid`, `limit?` (default 20, max 500) | Retrieve recent messages from a specific chat (individual or group), newest first |
+| `get_messages` | `jid`, `limit?` (default 20, max 500), `include_metadata?` (default False) | Retrieve recent messages from a specific chat (individual or group), newest first; set `include_metadata=True` for `schema=v2` |
 | `get_unread_chats` | `message_limit?` (default 5) | List all chats with unread messages and recent message previews |
 | `get_unread_messages` | None | Flat list of all unread messages across all chats |
 | `get_group_context` | `jid`, `limit?` (default 20) | Compact recent-turn window for a group chat in chronological order; strips own messages and empty content |
@@ -158,7 +164,7 @@ Bare-metal `whatsapp-mcp-server.service` reads `~/.config/whatsapp-bridge/env`, 
 |------|------------|-------------|
 | `list_groups` | None | List all group chats the account belongs to |
 | `get_group` | `jid` | Fetch full group metadata including participant list and admin flags |
-| `send_group_message` | `jid`, `text`, `quoted_message_id?`, `quoted_participant?`, `mentions?` | Send a plain-text message to a group chat (`jid` must end with `@g.us`); supports optional `mentions` list |
+| `send_group_message` | `jid`, `text`, `quoted_message_id?`, `quoted_participant?`, `mentions?`, `idempotency_key?`, `strict_quote?`, `expected_quoted_revision?`, `include_metadata?` | Send a plain-text message to a group chat (`jid` must end with `@g.us`); supports mentions, durable `idempotency_key`, `strict_quote`, and `schema=v2` (`scoped-agent` requires `quoted_message_id` and `idempotency_key` and locks `strict_quote=True`) |
 | `send_auto_message` | `jid`, `text`, `quoted_message_id?`, `quoted_participant?`, `mentions?` | Send to any JID, auto-routing to individual or group by suffix (bare numbers are treated as individuals) |
 
 ### Media Tools (3 tools)
@@ -173,7 +179,15 @@ Bare-metal `whatsapp-mcp-server.service` reads `~/.config/whatsapp-bridge/env`, 
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `semantic_search` | `query`, `chat_jid?`, `sender?`, `limit?` (default 10, bridge clamps 1-100) | Hybrid full-text + vector RRF search via `POST /api/search`; the query is embedded at query time by the bridge |
+| `semantic_search` | `query`, `chat_jid?`, `sender?`, `limit?` (default 10; bridge uses 20 for nonpositive values and caps at 100), `include_metadata?` (default False) | Hybrid full-text + vector RRF search via `POST /api/search`; set `include_metadata=True` for validated `SearchResponseV2` JSON |
+
+### Event Feed & Identity Tools (3 tools)
+
+| Tool | Parameters | Description |
+|------|------------|-------------|
+| `get_self_identity` | None | Return connected account `account_jid`, `phone_jid`, `lid_jid`, and verified `aliases` |
+| `poll_events` | `cursor?`, `bootstrap?` (default False), `limit?` (1-500, default 50), `chat_jids?`, `include_history?` (default False) | Bootstrap at feed head (`bootstrap=True`) or poll commit-ordered bridge events after a signed cursor |
+| `get_send_status` | `idempotency_key` | Query durable send intent state (`pending`, `confirmed`, `failed`, `unknown`) and `retry_safe` guidance (`legacy` and `scoped-agent` only) |
 
 ## Tool Details
 
@@ -198,16 +212,16 @@ All message tools accept recipient JIDs in two formats:
 
 To reply to or quote an existing message, provide:
 - `quoted_message_id`: The ID of the message being quoted
-- `quoted_participant`: The JID of the message sender (required if message is not in the bridge store)
+- `quoted_participant`: Optional sender JID. Strict mode requires a stored anchor and checks this JID against its sender and verified aliases, or fills it from the anchor if omitted.
 
-Example:
+Example (`legacy` MCP arguments; `scoped-agent` also requires `idempotency_key`):
 
 ```json
 {
   "to": "923001234567@s.whatsapp.net",
   "text": "Your reply here",
-  "quotedMessageId": "AAAAH5dVD1Hsc...",
-  "quotedParticipant": "923009876543@s.whatsapp.net"
+  "quoted_message_id": "AAAAH5dVD1Hsc...",
+  "quoted_participant": "923009876543@s.whatsapp.net"
 }
 ```
 
@@ -263,15 +277,15 @@ The server uses FastMCP's lifespan context to manage the bridge client lifecycle
 2. **Tool Calls**: Each tool retrieves the client from `ctx.lifespan_context["bridge"]`
 3. **Shutdown**: The client connection pool is cleanly closed
 
-If the bridge is not reachable during startup, the server fails immediately with a clear error message rather than confusing tool-level errors.
+If `GET /api/status` still fails after five attempts, startup fails. Scoped clients need `identity.read` and a matching `allowed_account_jid` for this check.
 
 ### Telemetry Middleware
 
-A single `TelemetryMiddleware` (registered on the server in `server.py`) wraps every `tools/call`. For each invocation it records the tool name, wall-clock duration in milliseconds, success flag, and error message to the bridge via `POST /api/telemetry/tool`. This is fire-and-forget: timing and recording are handled in one cross-cutting place (no per-tool boilerplate), the tool's return value is never altered, tool exceptions propagate unchanged, and any telemetry failure is swallowed so it can never break a tool call.
+Only `legacy` registers `TelemetryMiddleware` in `server.py`. It records each tool name, duration, success flag, and error message via a best-effort `POST /api/telemetry/tool` without changing the tool result or swallowing tool exceptions. Both scoped profiles omit this middleware and its POSTs.
 
 ### HTTP Retries
 
-- **GET requests**: Retried up to 3 times on transient network errors (ConnectError, TimeoutException) using exponential backoff (0.5s–5s)
+- **GET requests**: Up to 3 attempts on transient network errors (ConnectError, TimeoutException) using exponential backoff (0.5s–5s)
 - **POST requests**: Never retried to prevent duplicate messages, media uploads, reactions, edits, or revokes
 
 ### Send Throttling
@@ -280,12 +294,15 @@ Outbound send operations (`send_message`, `send_group_message`, `send_auto_messa
 
 ### Error Handling
 
-All HTTP errors are translated to `RuntimeError` with descriptive messages:
+`BridgeClient` translates known HTTP status/code pairs to fixed `RuntimeError` messages and suppresses underlying `httpx` exception chains. It does not echo URLs, credentials, or response bodies.
 
-- **503 Service Unavailable**: "WhatsApp not connected."
-- **Network errors**: "Bridge unavailable at {URL}: {error}"
-- **HTTP errors**: "Bridge HTTP {status}: {response_text}"
-- **Timeouts**: "Bridge request timed out: {error}"
+- **`503 NOT_CONNECTED`**: `WhatsApp not connected.` Other `503` codes need not indicate a disconnected session.
+- **Network errors**: `Bridge unavailable.`
+- **Unrecognized HTTP errors**: A fixed status-class message, e.g. `Bridge request failed with an HTTP server error.`
+- **Timeouts**: `Bridge request timed out.`
+- **Invalid JSON**: `Bridge returned an invalid JSON response.`
+
+After a keyed send timeout, `SEND_IN_PROGRESS`, or `SEND_OUTCOME_UNKNOWN`, quarantine the reply and call `get_send_status` before considering a replacement key.
 
 ## Logging
 
@@ -315,10 +332,10 @@ Noisy third-party libraries (`httpx`, `httpcore`) are suppressed to `WARNING` re
 ### Bridge Connection Error at Startup
 
 ```
-BridgeUnavailableError: Go WhatsApp bridge unreachable at http://localhost:8080
+BridgeUnavailableError: Go WhatsApp bridge is unavailable after 5 attempts.
 ```
 
-**Solution**: Ensure the Go bridge is running:
+**Solution**: Check bridge reachability and `BRIDGE_URL`. For scoped profiles also verify the credential, `identity.read` grant, and account pin. If an authorized local bridge start is needed:
 
 ```bash
 cd ../bridge
@@ -327,15 +344,13 @@ cd ../bridge
 
 ### "WhatsApp not connected" Error on Tool Call
 
-The bridge is running but the WhatsApp connection has dropped or was never established.
+`503 NOT_CONNECTED` can describe a disconnected session or a replay of a previous failed send, even after reconnecting.
 
-**Solution**: Check the bridge logs and restart it if necessary.
+**Solution**: Check current connectivity separately. For keyed sends, verify `status="failed"` and `retry_safe=true` with `get_send_status` before using a new key. A mid-flight disconnect returns `SEND_OUTCOME_UNKNOWN` and must be reconciled instead.
 
 ### Tool Returns Empty JSON
 
-The bridge returned a successful HTTP 200, but with unexpected data. This usually indicates a data consistency issue in the bridge store.
-
-**Solution**: Ensure the bridge has been running long enough to sync message history. If the issue persists, check the bridge data directory and logs.
+Empty results can be normal. Legacy tools use plain-text sentinels: `No new messages.` for `check_new_messages` and `check_triggers`, `No unread chats.` for `get_unread_chats`, and `No unread messages.` for `get_unread_messages`. Across profiles, empty `semantic_search` returns `No matching messages found.` by default; `include_metadata=True` returns validated JSON with `"results": []` and `"total": 0`. An empty `poll_events` page is still JSON and its cursor must be saved.
 
 ## Project Structure
 
@@ -353,6 +368,7 @@ mcp-server/
         ├── __init__.py
         ├── messages.py                     Message tools (send, check, get, unread, group context, reaction, edit, revoke, triggers)
         ├── contacts.py                     Contact tools (list, get)
+        ├── events.py                       Identity, event polling, and send status
         ├── groups.py                       Group tools (list, get, send, auto-send)
         ├── media.py                        Media tools (send, download, analyze)
         └── search.py                       Search tools (semantic_search)

@@ -6,7 +6,7 @@ creates extensions. It reads ``messages``, writes ``message_embeddings``, and
 stamps ``messages.embedded_at``.
 
 Target schema (bridge-owned):
-    messages           (id, chat_jid, content, timestamp, embedded_at, ...)
+    messages           (id, chat_jid, content, timestamp, revision, is_revoked, embedded_at, ...)
     message_embeddings (message_id, chat_jid, embedding vector(384), created_at)
 
 Usage:
@@ -87,16 +87,14 @@ def skip_non_embeddable(pg_conn: "psycopg2.extensions.connection") -> int:
     Empty-content rows (media-only messages, system events) would otherwise sit
     in the un-embedded pool forever and trip supervisor alerts. We stamp
     ``embedded_at`` without inserting an embedding row — which is correct, they
-    have no text to embed.
-
-    NOTE: the bridge schema has no ``is_revoked`` column, so the reference
-    worker's ``OR is_revoked = TRUE`` predicate is intentionally dropped.
+    have no text to embed. Revoked messages must retain a NULL stamp.
     """
     with pg_conn.cursor() as cur:
         cur.execute(
             """
             UPDATE messages SET embedded_at = NOW()
             WHERE embedded_at IS NULL
+              AND NOT is_revoked
               AND content = ''
             """
         )
@@ -108,9 +106,10 @@ def fetch_unembedded(pg_conn: "psycopg2.extensions.connection", batch_size: int)
     with pg_conn.cursor() as cur:
         cur.execute(
             """
-            SELECT id, chat_jid, content
+            SELECT id, chat_jid, content, revision
             FROM messages
             WHERE embedded_at IS NULL
+              AND NOT is_revoked
               AND content <> ''
             ORDER BY timestamp ASC
             LIMIT %s
@@ -142,32 +141,35 @@ def embed_batch(
     pg_conn: "psycopg2.extensions.connection",
     messages: list[dict],
 ) -> None:
-    """Embed a batch and persist vectors, then stamp the source messages.
+    """Persist each vector and stamp atomically, only for the fetched revision.
 
-    Insert targets the bridge-owned ``message_embeddings`` columns only:
-    (message_id, chat_jid, embedding). ``created_at`` defaults to NOW() in the
-    schema. ON CONFLICT DO NOTHING keeps re-runs idempotent.
+    The guarded UPDATE locks the parent before writing the embedding, matching
+    the bridge's edit/revoke lock order even on an autocommit connection.
     """
     texts = [m["content"] for m in messages]
     embeddings = encode_texts(model, texts)
 
+    persisted = 0
     with pg_conn.cursor() as cur:
         for msg, embedding in zip(messages, embeddings):
             vec_str = "[" + ",".join(str(float(v)) for v in embedding) + "]"
             cur.execute(
                 """
+                WITH current_message AS (
+                    UPDATE messages SET embedded_at = NOW()
+                     WHERE id = %s AND chat_jid = %s AND revision = %s
+                       AND NOT is_revoked AND embedded_at IS NULL
+                    RETURNING id, chat_jid
+                )
                 INSERT INTO message_embeddings (message_id, chat_jid, embedding)
-                VALUES (%s, %s, %s::vector)
-                ON CONFLICT (message_id, chat_jid) DO NOTHING
+                SELECT id, chat_jid, %s::vector FROM current_message
+                ON CONFLICT (message_id, chat_jid) DO UPDATE SET embedding = EXCLUDED.embedding
                 """,
-                (msg["id"], msg["chat_jid"], vec_str),
+                (msg["id"], msg["chat_jid"], msg["revision"], vec_str),
             )
-            cur.execute(
-                "UPDATE messages SET embedded_at = NOW() WHERE id = %s AND chat_jid = %s",
-                (msg["id"], msg["chat_jid"]),
-            )
+            persisted += cur.rowcount
 
-    logger.info("embedded %d messages", len(messages))
+    logger.info("embedded %d messages", persisted)
 
 
 def make_embed_handler(

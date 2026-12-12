@@ -1,12 +1,12 @@
 # WhatsApp Bridge
 
-Go HTTP server (layers L2/L3) that connects to WhatsApp via [whatsmeow](https://go.mau.fi/whatsmeow), captures every event into PostgreSQL, and exposes a REST API on `127.0.0.1:8080`. The Python FastMCP server consumes this API to deliver 21 MCP tools to any MCP/LLM host; Python enrichment workers (embedder, transcriber) read and write the same database. This bridge owns the schema and is the single writer to PostgreSQL.
+Go HTTP server (layers L2/L3) that connects to WhatsApp via [whatsmeow](https://go.mau.fi/whatsmeow), captures every event into PostgreSQL, and exposes a REST API on `127.0.0.1:8080`. The Python FastMCP server consumes this API to deliver 24 MCP tools in `legacy` mode (and opt-in scoped polling profiles) to any MCP/LLM host; Python enrichment workers (embedder, transcriber) read and write the same database. This bridge owns the schema and is the single writer to PostgreSQL.
 
 ## Overview
 
 The bridge wraps the [whatsmeow](https://go.mau.fi/whatsmeow) library (WhatsApp Web multi-device protocol) and persists messages, chats, contacts, media metadata, links, telemetry, and watermarks into **PostgreSQL with the `pgvector` extension**. It implements a supervised connection state machine with exponential backoff, QR-code pairing, keepalive monitoring, and a post-ban `BridgeHoldExit=78` cooldown; panic-like or ordinary status 2 remains restartable. On top of capture it provides hybrid full-text + vector search, a background media-retry worker, a per-tool telemetry sink, and a thin media-analysis proxy to the L3 transcriber.
 
-Security: the API has **no authentication** and must only be reachable on the loopback interface (`127.0.0.1` / `localhost`) or a compose-internal network. The bridge logs a warning at startup if `BRIDGE_ADDR` is not loopback.
+Security: keep `BRIDGE_ADDR` on loopback or a trusted internal network. With `BRIDGE_REQUIRE_AUTH=false`, only requests **without** `Authorization` receive `trusted-local` access. Empty, duplicate, or invalid credentials return `401 UNAUTHORIZED`. Scoped bearers cannot use legacy-only routes. `BRIDGE_SCOPED_ADDR` always requires authentication and serves only the 10 scoped routes. Scoped profiles require an `allowed_account_jid` pin and trusted MCP ingress.
 
 ## Prerequisites
 
@@ -48,7 +48,7 @@ The Dockerfile is a multi-stage build: a `golang:1.27.5-alpine3.25` builder comp
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DATABASE_URL` | (required) | PostgreSQL DSN. Example: `postgres://user:pass@host:5432/whatsapp?sslmode=disable`. The process exits if unset. |
-| `BRIDGE_ADDR` | `127.0.0.1:8080` | TCP bind address for the HTTP server. A warning is logged if this is not a loopback address — the API has no auth. |
+| `BRIDGE_ADDR` | `127.0.0.1:8080` | Primary HTTP listener; allows headerless legacy access by default. The bridge warns on non-loopback binds for either listener. |
 | `BRIDGE_DATA_DIR` | `./data` | Directory for **downloaded media files** (and the `BridgeHoldExit=78` cooldown marker). Created if missing; must be writable. Session/device data lives in PostgreSQL, not here. |
 | `BRIDGE_LOG_LEVEL` | `info` | Log verbosity: `debug`, `info`, `warn`, or `error`. Logs are JSON to stderr. |
 | `BRIDGE_LOG_STATUS_REQUESTS` | `true` | Exact lowercase `true`/`false`. When `false`, suppress successful `GET /api/status` access records only; errors, non-GET requests, and every other endpoint remain logged. |
@@ -59,6 +59,11 @@ The Dockerfile is a multi-stage build: a `golang:1.27.5-alpine3.25` builder comp
 | `MEDIA_MAX_DOWNLOAD_ATTEMPTS` | `3` | Max re-download attempts for one media row before it is flagged `download_permanently_failed`. |
 | `MEDIA_RETRY_BATCH_SIZE` | `10` | Maximum retry-eligible rows processed per cycle. |
 | `BRIDGE_MANAGED` | `false` | Exact lowercase `true`/`false`. Managed mode never emits a QR and returns reserved hold status 78 when pairing or a permanent reconnect action is required. |
+| `BRIDGE_SCOPED_ADDR` | (disabled) | Optional dedicated TCP listener that always requires bearer authentication and mounts only the 10 scoped routes. |
+| `BRIDGE_SCOPED_CLIENTS_FILE` | (disabled) | Optional JSON file defining scoped bearers. Each client requires a unique `token_sha256` digest and an exact `allowed_account_jid` pin; `trusted-local` is a reserved caller ID. |
+| `BRIDGE_REQUIRE_AUTH` | `false` | Exact lowercase `true`/`false`; when `true`, requires bearer authentication on `BRIDGE_ADDR` too. |
+| `BRIDGE_CURSOR_SECRET` | (DB-persisted random) | Optional explicit HMAC secret input for signing `/api/events` cursors. |
+| `BRIDGE_EVENT_RETENTION_DAYS` | `0` | Non-negative integer; `0` retains `bridge_events` indefinitely, `>0` enables hourly prefix pruning. |
 
 Managed systemd bridge runs read the transitional shared compatibility file `~/.config/whatsapp-bridge/env`. The bridge launches with exact `ExecStart=/usr/bin/env BRIDGE_ADDR=127.0.0.1:8080 BRIDGE_LOG_LEVEL=info %h/.local/bin/whatsapp-bridge`, making loopback/info authoritative over the environment file. Installer-managed directories/files are `0700`/`0600`, reject symlink/non-directory and symlink/non-regular paths, preserve content, and never print values.
 
@@ -80,12 +85,15 @@ DATABASE_URL='postgres://user:pass@localhost:5432/whatsapp?sslmode=disable' \
 
 ## REST API Endpoints
 
-All endpoints return JSON. Errors return `{"error":"...","code":"..."}` with an appropriate HTTP status. Query parameters and request bodies use snake_case (e.g. `chat_jid`, `message_id`, `quoted_message_id`). The router is [chi](https://github.com/go-chi/chi); a global 60s request timeout applies to every route except `POST /api/media/analyze` (190s).
+REST handler errors use `{"error":"...","code":"..."}`; keyed send state errors add `retry_safe`, and expired event cursors include feed bounds. Most parameters use snake_case, but `POST /api/send` uses `quotedMessageId` and `quotedParticipant` for quotes. The [chi](https://github.com/go-chi/chi) router sets a 60s request timeout except for `POST /api/media/analyze` (190s).
 
-26 routes are registered in `bridge/api/server.go`:
+30 routes are registered on the primary router in `bridge/api/server.go`, plus 10 scoped routes on the optional `BRIDGE_SCOPED_ADDR` listener (with opt-in `?schema=v2` responses and scoped bearer authorization):
 
 ```
 GET    /api/status
+GET    /api/identity
+GET    /api/events/head
+GET    /api/events
 GET    /api/messages
 GET    /api/messages/{id}
 GET    /api/messages/{id}/context
@@ -106,7 +114,8 @@ POST   /api/check/triggers
 POST   /api/download
 POST   /api/telemetry/tool
 POST   /api/media/analyze    (190s route timeout; thin proxy to the L3 transcriber)
-POST   /api/send             (rate-limited: ~2/s sustained, burst 5, up to 300ms jitter)
+POST   /api/send             (rate-limited: ~2/s sustained, burst 5, up to 300ms jitter; supports idempotency_key, strict_quote, ?schema=v2)
+GET    /api/send/status/{key}
 POST   /api/send/media       (rate-limited)
 POST   /api/send/reaction    (rate-limited)
 POST   /api/send/edit        (rate-limited)
@@ -156,7 +165,7 @@ DISCONNECTED -----> CONNECTING -----> CONNECTED
 
 PostgreSQL is the single source of truth. The bridge opens one `pgx` pool (`stdlib.OpenDB`, max 10 open / 5 idle connections) and serialises every write through a single writer goroutine. The whatsmeow device store uses the same database via `sqlstore.New(ctx, "pgx", databaseURL, ...)`, so credentials and key material live in PostgreSQL — there are no `.db` files and no SQLite anywhere.
 
-Schema is **bridge-owned**: only `bridge/migrations/` creates or alters tables, applied at startup with [golang-migrate](https://github.com/golang-migrate/migrate) (embedded via `iofs`). There are **12 migration pairs** through `000013`: `000001` and `000003`–`000013` (no `000002`). Never edit a committed migration; add the next numbered pair.
+Schema is **bridge-owned**: only `bridge/migrations/` creates or alters tables, applied at startup with [golang-migrate](https://github.com/golang-migrate/migrate) (embedded via `iofs`). There are **13 migration pairs** through `000014`: `000001` and `000003`–`000014` (no `000002`). Never edit a committed migration; add the next numbered pair.
 
 Active tables and the materialized view:
 
@@ -169,13 +178,16 @@ Active tables and the materialized view:
 | `message_embeddings` | One `embedding vector(384)` row per message (dimension fixed by the `EmbeddingDim = 384` constant and migration `000006`). |
 | `links` | URL/link index extracted from message content by `bridge/indexer/`. |
 | `telemetry_daily` | Daily rolling counters (sent, received, media, links). |
-| `telemetry_tool_calls` | Per-tool-call rows: `tool_name`, `duration_ms`, `success`, `error`. |
+| `telemetry_tool_calls` | Per-tool-call rows: `tool_name`, `duration_ms`, `success`, `error_msg`. |
 | `watermarks` | Per-chat `last_seen` cursor backing the `check_triggers` batch endpoint. |
 | `unread_summary` | Materialized view (migration `000004`) summarising unread chats; refreshed by the store. |
+| `event_feed_head` | Singleton commit-ordered feed head, retention floor, and persisted cursor signing secret (migration `000014`). |
+| `bridge_events` | Commit-ordered append-only event feed for polling clients (`message.*` and `enrichment.transcription`, migration `000014`). |
+| `outbound_send_intents` | Durable keyed send intents for idempotent `POST /api/send` and echo/receipt/history reconciliation (migration `000014`). |
 
 There is **no `group_participants` table**; group participants are fetched live from whatsmeow when `GET /api/groups/{jid}` is called.
 
-Historical migrations `000011`–`000013` are retained unchanged for database compatibility, not active functionality. They create `notification_outbox`, `notification_chat_sequences`, `bridge_outbound_origins`, and `messages.is_bridge_origin`; these objects and any existing data remain inert, with no runtime reads, writes, delivery, or pruning. Fresh databases still receive this historical schema. No cleanup migration is added, and existing migration versions must not be deleted, rewritten, or forced to hide schema differences. Starting the bridge still applies pending application migrations and WhatsMeow device-store upgrades; do not use startup as a read-only database check. Any destructive schema/data cleanup requires separate explicit authorization.
+Historical migrations `000011`–`000013` are retained unchanged for database compatibility. Migration `000014` adds the commit-ordered event feed (`event_feed_head`, `bridge_events`), `outbound_send_intents`, and additive `messages` metadata while reusing `bridge_outbound_origins` (from `000013`) for unkeyed outbound attribution; `notification_outbox` and `notification_chat_sequences` remain inert. Starting the bridge still applies pending application migrations and WhatsMeow device-store upgrades; do not use startup as a read-only database check. Any destructive schema/data cleanup requires separate explicit authorization.
 
 ## Enrichment, Search, and Background Work
 
@@ -195,7 +207,7 @@ A bounded background goroutine (gated by `MEDIA_RETRY_ENABLED`) re-downloads **r
 
 ### Telemetry
 
-`POST /api/telemetry/tool` accepts per-call records from the MCP server's telemetry middleware and writes them to `telemetry_tool_calls`, while capture and send paths bump the daily counters in `telemetry_daily`.
+`POST /api/telemetry/tool` is legacy-only and writes to `telemetry_tool_calls`. Only `MCP_PROFILE=legacy` registers the per-call middleware; `scoped-readonly` and `scoped-agent` omit telemetry POSTs. Bridge capture and send counters in `telemetry_daily` are separate.
 
 ## Project Structure
 
@@ -255,7 +267,7 @@ bridge/
 │   └── links.go                URL/link extraction from message content
 ├── migrations/
 │   ├── embed.go                go:embed of the .sql migration files
-│   └── 000001 + 000003–000013  12 up/down pairs; no 000002 (PostgreSQL + pgvector schema)
+│   └── 000001 + 000003–000014  13 up/down pairs; no 000002 (PostgreSQL + pgvector schema)
 └── data/                       Runtime directory for downloaded media + BridgeHoldExit=78 cooldown marker
     └── .gitkeep
 ```

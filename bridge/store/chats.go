@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -23,22 +24,68 @@ type ChatWithScore struct {
 	Relevance float64
 }
 
-// UpsertChat inserts or replaces a chat row.
+// UpsertChat inserts or updates a chat row without clobbering existing unread
+// counts when unread == 0 or moving last_message_time backwards. Use
+// MarkChatRead / ResetUnread to explicitly clear unread_count to 0.
 func (s *Store) UpsertChat(jid, name string, isGroup bool, unread int, lastTime time.Time, preview string) error {
 	return s.submit(func(tx *sql.Tx) error {
 		_, err := tx.Exec(
 			`INSERT INTO chats (jid, name, is_group, unread_count, last_message_time, last_message_preview)
 			 VALUES ($1, $2, $3, $4, $5, $6)
 			 ON CONFLICT(jid) DO UPDATE SET
-			     name                 = excluded.name,
-			     is_group             = excluded.is_group,
-			     unread_count         = excluded.unread_count,
-			     last_message_time    = excluded.last_message_time,
-			     last_message_preview = excluded.last_message_preview`,
-			jid, name, isGroup, unread, lastTime, preview,
+			     name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE chats.name END,
+			     is_group = excluded.is_group,
+			     unread_count = CASE WHEN excluded.unread_count > 0 THEN excluded.unread_count ELSE chats.unread_count END,
+			     last_message_time = CASE
+			         WHEN excluded.last_message_time IS NOT NULL
+			          AND (chats.last_message_time IS NULL OR excluded.last_message_time >= chats.last_message_time)
+			         THEN excluded.last_message_time
+			         ELSE chats.last_message_time
+			     END,
+			     last_message_preview = CASE
+			         WHEN excluded.last_message_preview <> ''
+			          AND (chats.last_message_time IS NULL OR excluded.last_message_time IS NULL OR excluded.last_message_time >= chats.last_message_time)
+			         THEN excluded.last_message_preview
+			         ELSE chats.last_message_preview
+			     END`,
+			jid, name, isGroup, unread, nullTime(lastTime), preview,
 		)
 		return err
 	})
+}
+
+// EnsureChat guarantees a chat row exists and monotonically updates its display
+// name (only when non-empty) and last-message timestamp/preview without ever
+// clobbering unread_count.
+func (s *Store) EnsureChat(ctx context.Context, jid, name string, isGroup bool, lastTime time.Time, preview string) error {
+	return s.submitContext(ctx, func(tx *sql.Tx) error {
+		return ensureChatTx(ctx, tx, jid, name, isGroup, lastTime, preview)
+	})
+}
+
+func ensureChatTx(ctx context.Context, tx *sql.Tx, jid, name string, isGroup bool, lastTime time.Time, preview string) error {
+	_, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO chats (jid, name, is_group, unread_count, last_message_time, last_message_preview)
+		 VALUES ($1, $2, $3, 0, $4, $5)
+		 ON CONFLICT(jid) DO UPDATE SET
+		     name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE chats.name END,
+		     is_group = excluded.is_group,
+		     last_message_time = CASE
+		         WHEN excluded.last_message_time IS NOT NULL
+		          AND (chats.last_message_time IS NULL OR excluded.last_message_time >= chats.last_message_time)
+		         THEN excluded.last_message_time
+		         ELSE chats.last_message_time
+		     END,
+		     last_message_preview = CASE
+		         WHEN excluded.last_message_preview <> ''
+		          AND (chats.last_message_time IS NULL OR excluded.last_message_time IS NULL OR excluded.last_message_time >= chats.last_message_time)
+		         THEN excluded.last_message_preview
+		         ELSE chats.last_message_preview
+		     END`,
+		jid, name, isGroup, nullTime(lastTime), preview,
+	)
+	return err
 }
 
 // GetChat returns the chat for the given JID, or sql.ErrNoRows if not found.

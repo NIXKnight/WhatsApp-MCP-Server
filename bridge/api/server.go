@@ -18,63 +18,127 @@ type Server struct {
 	handler *Handler
 }
 
-// NewServer constructs and configures the HTTP server with all routes and
-// middleware. It does not start listening.
-func NewServer(addr string, h *Handler, log *slog.Logger, logStatusRequests bool) *Server {
+// NewRouter constructs the primary BRIDGE_ADDR chi router. Legacy broad routes
+// are wrapped with requireLegacyOnlyMiddleware so bearer-authenticated scoped
+// principals can never bypass restrictions by calling broad routes on the
+// primary listener.
+func NewRouter(h *Handler, log *slog.Logger, logStatusRequests bool) chi.Router {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
 	r.Use(newSlogMiddleware(log, logStatusRequests))
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(AuthMiddleware(h.authCfg, h.requireAuth))
 
-	// Token-bucket limiter applied only to outbound send routes. WhatsApp
-	// penalises bursts of automated sends, so the bridge self-throttles and
-	// adds small human-timing jitter. Conservative anti-ban defaults: ~2 sends
-	// per second sustained, burst of 5, up to 300 ms jitter.
-	rl := NewRateLimiter(2.0, 5, 300)
+	rl := h.rateLimiter
+	if rl == nil {
+		rl = NewRateLimiter(2.0, 5, 300)
+	}
 
 	r.Route("/api", func(r chi.Router) {
+		// Scoped-aware routes (enforcing per-operation, account, and chat scope
+		// when authenticated with a scoped bearer token; unchanged for trusted-local).
 		r.Get("/status", h.Status)
+		r.Get("/identity", h.Identity)
+		r.Get("/events/head", h.EventsHead)
+		r.Get("/events", h.PollEvents)
 		r.Get("/messages", h.ListMessages)
 		r.Get("/messages/{id}", h.GetMessage)
 		r.Get("/messages/{id}/context", h.MessageContext)
-		r.Get("/messages/{id}/similar", h.SimilarMessages)
-		r.Put("/messages/{id}/embedding", h.UpsertEmbedding)
 		r.Post("/search", h.HybridSearch)
-		r.Get("/chats", h.ListChats)
-		r.Post("/chats/search", h.SearchChatsByTopic)
-		r.Get("/chats/{jid}", h.GetChat)
-		r.Get("/contacts", h.ListContacts)
-		r.Get("/contacts/similar", h.SimilarContacts)
-		r.Get("/contacts/{jid}", h.GetContact)
-		r.Get("/groups", h.ListGroups)
-		r.Get("/groups/{jid}", h.GetGroup)
-		r.Get("/unread", h.ListUnread)
-		r.Get("/check", h.CheckNewMessages)
-		r.Post("/check/triggers", h.CheckTriggers)
-		r.Post("/download", h.DownloadMedia)
-		r.Post("/telemetry/tool", h.RecordToolCall)
+		r.Get("/send/status/{key}", h.GetSendStatus)
 
-		// Media analysis is a thin proxy to the L3 transcriber, whose frame
-		// extraction + transcription can take well over a minute. Give this one
-		// route a 190s timeout (overriding the global 60s middleware) so the
-		// request is bounded by the analyzer client timeout rather than chi.
-		r.Group(func(r chi.Router) {
-			r.Use(middleware.Timeout(190 * time.Second))
-			r.Post("/media/analyze", h.HandleMediaAnalyze)
-		})
-
-		// Send routes (rate-limited, anti-ban).
 		r.Group(func(r chi.Router) {
 			r.Use(rl.Middleware)
 			r.Post("/send", h.SendMessage)
-			r.Post("/send/media", h.SendMedia)
-			r.Post("/send/reaction", h.SendReaction)
-			r.Post("/send/edit", h.EditMessage)
-			r.Post("/send/revoke", h.RevokeMessage)
+		})
+
+		// Broad legacy/admin routes: strictly forbidden to scoped principals.
+		r.Group(func(r chi.Router) {
+			r.Use(requireLegacyOnlyMiddleware)
+
+			r.Get("/messages/{id}/similar", h.SimilarMessages)
+			r.Put("/messages/{id}/embedding", h.UpsertEmbedding)
+			r.Get("/chats", h.ListChats)
+			r.Post("/chats/search", h.SearchChatsByTopic)
+			r.Get("/chats/{jid}", h.GetChat)
+			r.Get("/contacts", h.ListContacts)
+			r.Get("/contacts/similar", h.SimilarContacts)
+			r.Get("/contacts/{jid}", h.GetContact)
+			r.Get("/groups", h.ListGroups)
+			r.Get("/groups/{jid}", h.GetGroup)
+			r.Get("/unread", h.ListUnread)
+			r.Get("/check", h.CheckNewMessages)
+			r.Post("/check/triggers", h.CheckTriggers)
+			r.Post("/download", h.DownloadMedia)
+			r.Post("/telemetry/tool", h.RecordToolCall)
+
+			// Media analysis is a thin proxy to the L3 transcriber, whose frame
+			// extraction + transcription can take well over a minute. Give this one
+			// route a 190s timeout (overriding the global 60s middleware) so the
+			// request is bounded by the analyzer client timeout rather than chi.
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.Timeout(190 * time.Second))
+				r.Post("/media/analyze", h.HandleMediaAnalyze)
+			})
+
+			// Legacy send routes (rate-limited, anti-ban).
+			r.Group(func(r chi.Router) {
+				r.Use(rl.Middleware)
+				r.Post("/send/media", h.SendMedia)
+				r.Post("/send/reaction", h.SendReaction)
+				r.Post("/send/edit", h.EditMessage)
+				r.Post("/send/revoke", h.RevokeMessage)
+			})
 		})
 	})
+
+	return r
+}
+
+// NewScopedRouter constructs the dedicated BRIDGE_SCOPED_ADDR chi router.
+// It ALWAYS requires bearer authentication (fail-closed 401 when missing or
+// invalid) and mounts ONLY the narrow scoped route surface — broad legacy
+// routes are never mounted on this listener.
+func NewScopedRouter(h *Handler, log *slog.Logger, logStatusRequests bool) chi.Router {
+	r := chi.NewRouter()
+
+	r.Use(middleware.RequestID)
+	r.Use(newSlogMiddleware(log, logStatusRequests))
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(AuthMiddleware(h.authCfg, true))
+
+	rl := h.rateLimiter
+	if rl == nil {
+		rl = NewRateLimiter(2.0, 5, 300)
+	}
+
+	r.Route("/api", func(r chi.Router) {
+		r.Get("/status", h.Status)
+		r.Get("/identity", h.Identity)
+		r.Get("/events/head", h.EventsHead)
+		r.Get("/events", h.PollEvents)
+		r.Get("/messages", h.ListMessages)
+		r.Get("/messages/{id}", h.GetMessage)
+		r.Get("/messages/{id}/context", h.MessageContext)
+		r.Post("/search", h.HybridSearch)
+		r.Get("/send/status/{key}", h.GetSendStatus)
+
+		r.Group(func(r chi.Router) {
+			r.Use(rl.Middleware)
+			r.Post("/send", h.SendMessage)
+		})
+	})
+
+	return r
+}
+
+// NewServer constructs and configures the primary HTTP server with all routes
+// and middleware. It does not start listening.
+func NewServer(addr string, h *Handler, log *slog.Logger, logStatusRequests bool) *Server {
+	r := NewRouter(h, log, logStatusRequests)
 
 	srv := &http.Server{
 		Addr:        addr,
@@ -84,8 +148,27 @@ func NewServer(addr string, h *Handler, log *slog.Logger, logStatusRequests bool
 		// proxies the L3 transcriber (frame extraction + transcription), which
 		// can run well past a minute; chi cannot exempt a single route from the
 		// server-wide write deadline, so it is widened to 200s for all routes.
-		// Safe because the bridge binds loopback / compose-internal with no auth.
 		WriteTimeout: 200 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	return &Server{
+		srv:     srv,
+		log:     log,
+		handler: h,
+	}
+}
+
+// NewScopedServer constructs the dedicated scoped HTTP server bound to addr
+// using NewScopedRouter. It does not start listening.
+func NewScopedServer(addr string, h *Handler, log *slog.Logger, logStatusRequests bool) *Server {
+	r := NewScopedRouter(h, log, logStatusRequests)
+
+	srv := &http.Server{
+		Addr:         addr,
+		Handler:      r,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 90 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
 
@@ -141,9 +224,14 @@ func newSlogMiddleware(log *slog.Logger, logStatusRequests bool) func(http.Handl
 			if !logStatusRequests && r.Method == http.MethodGet && r.URL.Path == "/api/status" && ww.Status() >= 200 && ww.Status() < 400 {
 				return
 			}
+			// Log only the matched pattern: path parameters can contain idempotency keys.
+			route := chi.RouteContext(r.Context()).RoutePattern()
+			if route == "" {
+				route = "/unmatched"
+			}
 			log.Info("http",
 				"method", r.Method,
-				"path", r.URL.Path,
+				"path", route,
 				"status", ww.Status(),
 				"bytes", ww.BytesWritten(),
 				"duration", time.Since(start),

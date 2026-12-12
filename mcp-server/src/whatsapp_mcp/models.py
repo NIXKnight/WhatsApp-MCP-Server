@@ -366,6 +366,364 @@ class DownloadResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# V2 polling, identity, send status, and search contracts
+# ---------------------------------------------------------------------------
+
+OriginKind = Literal["external", "manual_self", "bridge_api", "unknown"]
+CaptureSource = Literal["live", "history_sync", "outbound_api", "legacy"]
+RevokedBy = Literal["sender", "admin", "unknown"]
+FeedEventKind = Literal[
+    "message.live",
+    "message.outbound",
+    "message.history_sync",
+    "message.edited",
+    "message.revoked",
+    "enrichment.transcription",
+]
+SendStatus = Literal["pending", "confirmed", "failed", "unknown"]
+ReconciledVia = Literal[
+    "send_ack",
+    "message_event",
+    "receipt_event",
+    "history_sync",
+]
+
+
+class SelfIdentityResponse(StrictBridgeModel):
+    """Response from ``GET /api/identity``."""
+
+    account_jid: str
+    phone_jid: str
+    lid_jid: str
+    aliases: list[str]
+    is_connected: bool
+    state: str = Field(min_length=1)
+
+
+class MessageResponseV2(MessageResponse):
+    """Enriched v2 message contract returned when ``schema=v2`` is requested."""
+
+    schema_version: Literal[2]
+    account_jid: str
+    chat_alt_jid: str | None = Field(default=None, min_length=1)
+    sender_alt_jid: str | None = Field(default=None, min_length=1)
+    mentions_known: bool
+    mentioned_jids: list[str] | None
+    mention_aliases: dict[str, str] | None = None
+    is_forwarded: bool
+    origin_kind: OriginKind
+    origin_caller: str | None = Field(default=None, min_length=1)
+    outbound_intent_key: str | None = Field(default=None, min_length=1)
+    capture_source: CaptureSource
+    captured_at: BridgeDatetime
+    revision: int = Field(ge=1)
+    edited_at: BridgeDatetime | None = None
+    is_revoked: bool
+    revoked_at: BridgeDatetime | None = None
+    revoked_by: RevokedBy | None = None
+    revoked_actor_jid: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_zero_omitempty_v2(cls, value: Any) -> Any:
+        """Reject explicit empty values or nulls for Go omitempty v2 fields."""
+        if not isinstance(value, Mapping):
+            return value
+        if value.get("mention_aliases") == {}:
+            raise ValueError("explicit empty omitempty field")
+        empty_string_fields = {
+            "chat_alt_jid",
+            "sender_alt_jid",
+            "origin_caller",
+            "outbound_intent_key",
+            "revoked_by",
+            "revoked_actor_jid",
+        }
+        if any(
+            value.get(field) == ""
+            for field in empty_string_fields
+            if field in value
+        ):
+            raise ValueError("explicit empty omitempty field")
+        null_omitempty_fields = empty_string_fields | {
+            "mention_aliases",
+            "edited_at",
+            "revoked_at",
+        }
+        if any(
+            value.get(field) is None
+            for field in null_omitempty_fields
+            if field in value
+        ):
+            raise ValueError("explicit null omitempty field")
+        return value
+
+    @model_validator(mode="after")
+    def validate_mentions_invariant(self) -> MessageResponseV2:
+        """Preserve tri-state mentions and allow aliases only for known mentions."""
+        if not (
+            (self.mentions_known and self.mentioned_jids is not None)
+            or (not self.mentions_known and self.mentioned_jids is None)
+        ):
+            raise ValueError(
+                "mentioned_jids must be a list when mentions_known is True "
+                "and None when mentions_known is False"
+            )
+        if self.mention_aliases is not None and (
+            not self.mentions_known
+            or not set(self.mention_aliases).issubset(self.mentioned_jids or ())
+        ):
+            raise ValueError(
+                "mention_aliases requires known mentions and keys in mentioned_jids"
+            )
+        return self
+
+
+class MessageResponseV2Envelope(StrictBridgeModel):
+    """Exact response from ``GET /api/messages/{id}?schema=v2``."""
+
+    schema_version: Literal[2]
+    message: MessageResponseV2
+
+
+class MessagesResponseV2(StrictBridgeModel):
+    """Exact response from ``GET /api/messages?schema=v2``."""
+
+    schema_version: Literal[2]
+    messages: list[MessageResponseV2]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=0)
+    offset: int = Field(ge=0)
+
+
+class FeedEvent(StrictBridgeModel):
+    """One committed bridge event returned by ``GET /api/events``."""
+
+    event_seq: int = Field(ge=1)
+    event_id: str = Field(min_length=1)
+    event_kind: FeedEventKind
+    account_jid: str
+    chat_jid: str = Field(min_length=1)
+    chat_alt_jid: str | None = Field(default=None, min_length=1)
+    message_id: str = Field(min_length=1)
+    message_revision: int = Field(ge=1)
+    message_timestamp: BridgeDatetime | None = None
+    captured_at: BridgeDatetime
+    is_from_me: bool
+    origin_kind: OriginKind
+    origin_caller: str | None = Field(default=None, min_length=1)
+    metadata: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_zero_omitempty(cls, value: Any) -> Any:
+        """Reject explicit empty values or nulls for Go omitempty fields."""
+        if not isinstance(value, Mapping):
+            return value
+        if value.get("metadata") == {}:
+            raise ValueError("explicit empty omitempty field")
+        empty_string_fields = {"chat_alt_jid", "origin_caller"}
+        if any(
+            value.get(field) == ""
+            for field in empty_string_fields
+            if field in value
+        ):
+            raise ValueError("explicit empty omitempty field")
+        null_omitempty_fields = empty_string_fields | {
+            "message_timestamp",
+            "metadata",
+        }
+        if any(
+            value.get(field) is None
+            for field in null_omitempty_fields
+            if field in value
+        ):
+            raise ValueError("explicit null omitempty field")
+        return value
+
+
+class PollEventsResponse(StrictBridgeModel):
+    """Exact response from ``GET /api/events/head`` and ``GET /api/events``."""
+
+    schema_version: Literal[2]
+    cursor: str = Field(min_length=1)
+    head_seq: int = Field(ge=0)
+    min_available_seq: int = Field(ge=1)
+    account_jid: str
+    chat_jids: list[str]
+    include_history: bool
+    events: list[FeedEvent]
+    has_more: bool
+    retention_days: int = Field(ge=0)
+
+
+class SendResponseV2(StrictBridgeModel):
+    """Validated response from ``POST /api/send?schema=v2``."""
+
+    schema_version: Literal[2]
+    success: Literal[True]
+    status: Literal["confirmed"]
+    message_id: str = Field(min_length=1)
+    idempotency_key: str | None = Field(default=None, min_length=1)
+    replayed: bool
+    account_jid: str
+    chat_jid: str = Field(min_length=1)
+    origin_kind: Literal["bridge_api"]
+    origin_caller: str | None = Field(default=None, min_length=1)
+    quoted_message_id: str | None = Field(default=None, min_length=1)
+    quoted_participant: str | None = Field(default=None, min_length=1)
+    reconciled_via: ReconciledVia | None = None
+    timestamp: BridgeDatetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_zero_omitempty(cls, value: Any) -> Any:
+        """Reject explicit empty strings or nulls for Go omitempty fields."""
+        if not isinstance(value, Mapping):
+            return value
+        empty_string_fields = {
+            "idempotency_key",
+            "origin_caller",
+            "quoted_message_id",
+            "quoted_participant",
+            "reconciled_via",
+        }
+        if any(
+            value.get(field) == ""
+            for field in empty_string_fields
+            if field in value
+        ):
+            raise ValueError("explicit empty omitempty field")
+        if any(
+            value.get(field) is None
+            for field in empty_string_fields
+            if field in value
+        ):
+            raise ValueError("explicit null omitempty field")
+        return value
+
+
+class SendStatusResponse(StrictBridgeModel):
+    """Validated response from ``GET /api/send/status/{idempotency_key}``."""
+
+    schema_version: Literal[2]
+    idempotency_key: str = Field(min_length=1)
+    status: SendStatus
+    account_jid: str
+    chat_jid: str = Field(min_length=1)
+    origin_kind: Literal["bridge_api"]
+    origin_caller: str | None = Field(default=None, min_length=1)
+    message_id: str | None = Field(default=None, min_length=1)
+    quoted_message_id: str | None = Field(default=None, min_length=1)
+    quoted_participant: str | None = Field(default=None, min_length=1)
+    retry_safe: bool
+    reconciled_via: ReconciledVia | None = None
+    error_code: str | None = Field(default=None, min_length=1)
+    sent_at: BridgeDatetime | None = None
+    created_at: BridgeDatetime
+    updated_at: BridgeDatetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_zero_omitempty(cls, value: Any) -> Any:
+        """Reject explicit empty strings or nulls for Go omitempty fields."""
+        if not isinstance(value, Mapping):
+            return value
+        empty_string_fields = {
+            "origin_caller",
+            "message_id",
+            "quoted_message_id",
+            "quoted_participant",
+            "reconciled_via",
+            "error_code",
+        }
+        if any(
+            value.get(field) == ""
+            for field in empty_string_fields
+            if field in value
+        ):
+            raise ValueError("explicit empty omitempty field")
+        if any(
+            value.get(field) is None
+            for field in empty_string_fields | {"sent_at"}
+            if field in value
+        ):
+            raise ValueError("explicit null omitempty field")
+        return value
+
+    @model_validator(mode="after")
+    def validate_message_id_by_status(self) -> SendStatusResponse:
+        """Ensure message_id is present iff send status is confirmed."""
+        if self.status == "confirmed":
+            if not self.message_id:
+                raise ValueError(
+                    "confirmed send status requires a non-empty message_id"
+                )
+        elif self.message_id is not None:
+            raise ValueError(
+                "non-confirmed send status must not include message_id"
+            )
+        return self
+
+
+class SearchResultV2(StrictBridgeModel):
+    """One search hit in ``POST /api/search?schema=v2``."""
+
+    id: str = Field(min_length=1)
+    account_jid: str
+    chat_jid: str = Field(min_length=1)
+    chat_alt_jid: str | None = Field(default=None, min_length=1)
+    sender: str
+    sender_alt_jid: str | None = Field(default=None, min_length=1)
+    sender_name: str
+    content: str
+    timestamp: BridgeDatetime
+    is_from_me: bool
+    revision: int = Field(ge=1)
+    is_revoked: bool
+    origin_kind: OriginKind
+    origin_caller: str | None = Field(default=None, min_length=1)
+    score: float | int
+    snippet: str | None = Field(default=None, min_length=1)
+    match_type: str = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_zero_omitempty(cls, value: Any) -> Any:
+        """Reject explicit empty strings on optional omitempty string fields."""
+        if not isinstance(value, Mapping):
+            return value
+        empty_string_fields = {
+            "chat_alt_jid",
+            "sender_alt_jid",
+            "origin_caller",
+            "snippet",
+        }
+        if any(
+            value.get(field) == ""
+            for field in empty_string_fields
+            if field in value
+        ):
+            raise ValueError("explicit empty omitempty field")
+        if any(
+            value.get(field) is None
+            for field in empty_string_fields
+            if field in value
+        ):
+            raise ValueError("explicit null omitempty field")
+        return value
+
+
+class SearchResponseV2(StrictBridgeModel):
+    """Exact response from ``POST /api/search?schema=v2``."""
+
+    schema_version: Literal[2]
+    results: list[SearchResultV2]
+    query: str
+    total: int = Field(ge=0)
+
+
+# ---------------------------------------------------------------------------
 # Generic passthrough helper
 # ---------------------------------------------------------------------------
 

@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func TestSlogMiddlewareStatusRequestFiltering(t *testing.T) {
@@ -54,7 +56,7 @@ func TestSlogMiddlewareStatusRequestFiltering(t *testing.T) {
 		{
 			name: "disabled status lookalike", method: http.MethodGet,
 			target: "/api/status/", status: http.StatusNotFound,
-			wantLog: true, wantPath: "/api/status/",
+			wantLog: true, wantPath: "/unmatched",
 		},
 		{
 			name: "enabled successful status", logStatusRequests: true, method: http.MethodGet,
@@ -81,7 +83,10 @@ func TestSlogMiddlewareStatusRequestFiltering(t *testing.T) {
 				}
 				w.WriteHeader(tt.status)
 			})
-			handler := newSlogMiddleware(logger, tt.logStatusRequests)(next)
+			handler := chi.NewRouter()
+			handler.Use(newSlogMiddleware(logger, tt.logStatusRequests))
+			handler.Handle("/api/status", next)
+			handler.Handle("/api/messages", next)
 			request := httptest.NewRequest(tt.method, tt.target, strings.NewReader("TEST_BODY_MARKER"))
 			recorder := httptest.NewRecorder()
 
@@ -112,5 +117,29 @@ func TestSlogMiddlewareStatusRequestFiltering(t *testing.T) {
 				t.Fatal("HTTP access record did not preserve request metadata")
 			}
 		})
+	}
+}
+
+func TestSlogMiddlewareRedactsIdempotencyKey(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	router := chi.NewRouter()
+	router.Use(newSlogMiddleware(logger, true))
+	router.Route("/api", func(r chi.Router) {
+		r.Get("/send/status/{key}", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+	})
+
+	const key = "secret-idem-key-123"
+	router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/send/status/"+key, nil))
+	if strings.Contains(output.String(), key) {
+		t.Fatal("HTTP access record leaked an idempotency key")
+	}
+	var record struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &record); err != nil || record.Path != "/api/send/status/{key}" {
+		t.Fatal("HTTP access record did not contain the send status route pattern")
 	}
 }

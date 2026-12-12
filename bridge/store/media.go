@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -132,8 +134,21 @@ func (s *Store) MarkMediaDownloadFailed(messageID, chatJID, errMsg string, struc
 
 // SetMediaTranscription stores a transcription result and stamps transcribed_at.
 func (s *Store) SetMediaTranscription(messageID, chatJID, transcription, lang string) error {
-	return s.submit(func(tx *sql.Tx) error {
-		_, err := tx.Exec(
+	ctx := context.Background()
+	return s.submitContext(ctx, func(tx *sql.Tx) error {
+		// Match ApplyMessageRevoke's lock order: messages before messages_media.
+		var revoked bool
+		err := tx.QueryRowContext(ctx,
+			`SELECT is_revoked FROM messages WHERE id = $1 AND chat_jid = $2 FOR SHARE`,
+			messageID, chatJID,
+		).Scan(&revoked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil || revoked {
+			return err
+		}
+		_, err = tx.ExecContext(ctx,
 			`UPDATE messages_media
 			    SET transcription = $1,
 			        transcription_lang = $2,
@@ -170,19 +185,21 @@ func (s *Store) ListPendingTranscriptions(limit int) ([]MediaRow, error) {
 		limit = 50
 	}
 	rows, err := s.db.Query(
-		`SELECT message_id, chat_jid, media_type,
-		        COALESCE(mime_type, ''), COALESCE(filename, ''), COALESCE(file_length, 0),
-		        media_key, file_sha256, file_enc_sha256,
-		        COALESCE(url, ''), COALESCE(direct_path, ''),
-		        COALESCE(local_path, ''), downloaded_at, download_attempts,
-		        download_permanently_failed,
-		        COALESCE(transcription, ''), COALESCE(transcription_lang, ''), transcribed_at
-		   FROM messages_media
-		  WHERE media_type = 'audio'
-		    AND transcribed_at IS NULL
-		    AND NOT download_permanently_failed
-		    AND local_path IS NOT NULL
-		  ORDER BY created_at ASC
+		`SELECT mm.message_id, mm.chat_jid, mm.media_type,
+		        COALESCE(mm.mime_type, ''), COALESCE(mm.filename, ''), COALESCE(mm.file_length, 0),
+		        mm.media_key, mm.file_sha256, mm.file_enc_sha256,
+		        COALESCE(mm.url, ''), COALESCE(mm.direct_path, ''),
+		        COALESCE(mm.local_path, ''), mm.downloaded_at, mm.download_attempts,
+		        mm.download_permanently_failed,
+		        COALESCE(mm.transcription, ''), COALESCE(mm.transcription_lang, ''), mm.transcribed_at
+		   FROM messages_media mm
+		   JOIN messages m ON m.id = mm.message_id AND m.chat_jid = mm.chat_jid
+		  WHERE mm.media_type = 'audio'
+		    AND NOT m.is_revoked
+		    AND mm.transcribed_at IS NULL
+		    AND NOT mm.download_permanently_failed
+		    AND mm.local_path IS NOT NULL
+		  ORDER BY mm.created_at ASC
 		  LIMIT $1`,
 		limit,
 	)

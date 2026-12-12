@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"net/http"
 
-	"github.com/go-chi/chi/v5"
 	"go.mau.fi/whatsmeow/types"
 
 	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/client"
@@ -38,8 +37,8 @@ func (h *Handler) ListGroups(w http.ResponseWriter, r *http.Request) {
 
 // GetGroup returns a single group with participant metadata.
 func (h *Handler) GetGroup(w http.ResponseWriter, r *http.Request) {
-	jidStr := chi.URLParam(r, "jid")
-	if !jidRe.MatchString(jidStr) {
+	jidStr, err := extractRouteParam(r, "jid")
+	if err != nil || !jidRe.MatchString(jidStr) {
 		writeError(w, http.StatusBadRequest, "invalid JID format", "INVALID_JID")
 		return
 	}
@@ -69,8 +68,8 @@ func (h *Handler) GetGroup(w http.ResponseWriter, r *http.Request) {
 		ChatResponse: toChatResponse(*chat),
 	}
 
-	if h.client.State() == client.StateConnected {
-		if gi, err := h.client.WA.GetGroupInfo(r.Context(), jid); err == nil {
+	if h.client != nil && h.client.State() == client.StateConnected {
+		if gi, err := h.client.GetGroupInfo(r.Context(), jid); err == nil && gi != nil {
 			for _, p := range gi.Participants {
 				resp.Participants = append(resp.Participants, GroupParticipant{
 					JID:          p.JID.String(),

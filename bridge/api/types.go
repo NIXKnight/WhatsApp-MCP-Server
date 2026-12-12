@@ -12,6 +12,69 @@ type ErrorResponse struct {
 	Code  string `json:"code"`
 }
 
+// SendErrorResponse extends ErrorResponse with retry_safe guidance for keyed
+// outbound send failures and unknown outcomes.
+type SendErrorResponse struct {
+	Error     string `json:"error"`
+	Code      string `json:"code"`
+	RetrySafe bool   `json:"retry_safe"`
+}
+
+// CursorExpiredResponse is returned with HTTP 410 when an event poll cursor
+// falls outside the retained sequence window.
+type CursorExpiredResponse struct {
+	Error           string `json:"error"`
+	Code            string `json:"code"`
+	MinAvailableSeq int64  `json:"min_available_seq"`
+	HeadSeq         int64  `json:"head_seq"`
+}
+
+// ---- Identity -----------------------------------------------------------
+
+// IdentityResponse is returned by GET /api/identity.
+type IdentityResponse struct {
+	AccountJID  string   `json:"account_jid"`
+	PhoneJID    string   `json:"phone_jid"`
+	LIDJID      string   `json:"lid_jid"`
+	Aliases     []string `json:"aliases"`
+	IsConnected bool     `json:"is_connected"`
+	State       string   `json:"state"`
+}
+
+// ---- Event Feed ---------------------------------------------------------
+
+// BridgeEventItem is one commit-ordered event returned by GET /api/events.
+type BridgeEventItem struct {
+	EventSeq         int64          `json:"event_seq"`
+	EventID          string         `json:"event_id"`
+	EventKind        string         `json:"event_kind"`
+	AccountJID       string         `json:"account_jid"`
+	ChatJID          string         `json:"chat_jid"`
+	ChatAltJID       string         `json:"chat_alt_jid,omitempty"`
+	MessageID        string         `json:"message_id"`
+	MessageRevision  int            `json:"message_revision"`
+	MessageTimestamp *time.Time     `json:"message_timestamp,omitempty"`
+	CapturedAt       time.Time      `json:"captured_at"`
+	IsFromMe         bool           `json:"is_from_me"`
+	OriginKind       string         `json:"origin_kind"`
+	OriginCaller     string         `json:"origin_caller,omitempty"`
+	Metadata         map[string]any `json:"metadata,omitempty"`
+}
+
+// EventsResponse is returned by GET /api/events/head and GET /api/events.
+type EventsResponse struct {
+	SchemaVersion   int               `json:"schema_version"`
+	Cursor          string            `json:"cursor"`
+	HeadSeq         int64             `json:"head_seq"`
+	MinAvailableSeq int64             `json:"min_available_seq"`
+	AccountJID      string            `json:"account_jid"`
+	ChatJIDs        []string          `json:"chat_jids"`
+	IncludeHistory  bool              `json:"include_history"`
+	Events          []BridgeEventItem `json:"events"`
+	HasMore         bool              `json:"has_more"`
+	RetentionDays   int               `json:"retention_days"`
+}
+
 // ---- Status -------------------------------------------------------------
 
 // StatusResponse is returned by GET /api/status.
@@ -61,6 +124,63 @@ type MessagesResponse struct {
 	Total    int               `json:"total"`
 	Limit    int               `json:"limit"`
 	Offset   int               `json:"offset"`
+}
+
+// MessageResponseV2 is the schema=v2 representation of a single message,
+// preserving every legacy v1 field and adding verified identity, native
+// mention, origin, capture, edit revision, and revocation metadata.
+type MessageResponseV2 struct {
+	SchemaVersion     int               `json:"schema_version"`
+	ID                string            `json:"id"`
+	AccountJID        string            `json:"account_jid"`
+	ChatJID           string            `json:"chat_jid"`
+	ChatAltJID        string            `json:"chat_alt_jid,omitempty"`
+	Sender            string            `json:"sender"`
+	SenderAltJID      string            `json:"sender_alt_jid,omitempty"`
+	SenderName        string            `json:"sender_name"`
+	Content           string            `json:"content"`
+	Timestamp         time.Time         `json:"timestamp"`
+	IsFromMe          bool              `json:"is_from_me"`
+	MediaType         string            `json:"media_type,omitempty"`
+	Filename          string            `json:"filename,omitempty"`
+	URL               string            `json:"url,omitempty"`
+	FileLength        int64             `json:"file_length,omitempty"`
+	PushName          string            `json:"push_name,omitempty"`
+	QuotedMessageID   string            `json:"quoted_message_id,omitempty"`
+	QuotedParticipant string            `json:"quoted_participant,omitempty"`
+	Snippet           string            `json:"snippet,omitempty"`
+	Transcription     string            `json:"transcription,omitempty"`
+	TranscribedAt     *time.Time        `json:"transcribed_at,omitempty"`
+	MentionsKnown     bool              `json:"mentions_known"`
+	MentionedJIDs     *[]string         `json:"mentioned_jids"`
+	MentionAliases    map[string]string `json:"mention_aliases,omitempty"`
+	IsForwarded       bool              `json:"is_forwarded"`
+	OriginKind        string            `json:"origin_kind"`
+	OriginCaller      string            `json:"origin_caller,omitempty"`
+	OutboundIntentKey string            `json:"outbound_intent_key,omitempty"`
+	CaptureSource     string            `json:"capture_source"`
+	CapturedAt        time.Time         `json:"captured_at"`
+	Revision          int               `json:"revision"`
+	EditedAt          *time.Time        `json:"edited_at,omitempty"`
+	IsRevoked         bool              `json:"is_revoked"`
+	RevokedAt         *time.Time        `json:"revoked_at,omitempty"`
+	RevokedBy         string            `json:"revoked_by,omitempty"`
+	RevokedActorJID   string            `json:"revoked_actor_jid,omitempty"`
+}
+
+// MessageResponseV2Envelope wraps one exact schema=v2 message.
+type MessageResponseV2Envelope struct {
+	SchemaVersion int               `json:"schema_version"`
+	Message       MessageResponseV2 `json:"message"`
+}
+
+// MessagesResponseV2 wraps a list of schema=v2 messages with pagination metadata.
+type MessagesResponseV2 struct {
+	SchemaVersion int                 `json:"schema_version"`
+	Messages      []MessageResponseV2 `json:"messages"`
+	Total         int                 `json:"total"`
+	Limit         int                 `json:"limit"`
+	Offset        int                 `json:"offset"`
 }
 
 // ---- Chats --------------------------------------------------------------
@@ -184,13 +304,59 @@ type SendRequest struct {
 	QuotedParticipant string `json:"quotedParticipant,omitempty"`
 	// Mentions is an optional list of JIDs tagged in the message.
 	Mentions []string `json:"mentions,omitempty"`
+	// IdempotencyKey optionally makes the send durably idempotent per
+	// (account_jid, caller_id, idempotency_key).
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	// StrictQuote enforces anchor validation against stored message state.
+	StrictQuote bool `json:"strict_quote,omitempty"`
+	// ExpectedQuotedRevision optionally pins the quoted message revision.
+	ExpectedQuotedRevision int `json:"expected_quoted_revision,omitempty"`
 }
 
-// SendResponse is returned by POST /api/send.
+// SendResponse is returned by POST /api/send (v1).
 // Returns success/message_id to match Python MCP expectations.
 type SendResponse struct {
 	Success   bool   `json:"success"`
 	MessageID string `json:"message_id"`
+}
+
+// SendResponseV2 is returned by POST /api/send when schema=v2 is requested.
+type SendResponseV2 struct {
+	SchemaVersion     int       `json:"schema_version"`
+	Success           bool      `json:"success"`
+	Status            string    `json:"status"`
+	MessageID         string    `json:"message_id"`
+	IdempotencyKey    string    `json:"idempotency_key,omitempty"`
+	Replayed          bool      `json:"replayed"`
+	AccountJID        string    `json:"account_jid"`
+	ChatJID           string    `json:"chat_jid"`
+	OriginKind        string    `json:"origin_kind"`
+	OriginCaller      string    `json:"origin_caller,omitempty"`
+	QuotedMessageID   string    `json:"quoted_message_id,omitempty"`
+	QuotedParticipant string    `json:"quoted_participant,omitempty"`
+	ReconciledVia     string    `json:"reconciled_via,omitempty"`
+	Timestamp         time.Time `json:"timestamp"`
+}
+
+// SendStatusResponse is returned by GET /api/send/status/{key}.
+// MessageID is populated ONLY when Status == "confirmed".
+type SendStatusResponse struct {
+	SchemaVersion     int        `json:"schema_version"`
+	IdempotencyKey    string     `json:"idempotency_key"`
+	Status            string     `json:"status"`
+	AccountJID        string     `json:"account_jid"`
+	ChatJID           string     `json:"chat_jid"`
+	OriginKind        string     `json:"origin_kind"`
+	OriginCaller      string     `json:"origin_caller,omitempty"`
+	MessageID         string     `json:"message_id,omitempty"`
+	QuotedMessageID   string     `json:"quoted_message_id,omitempty"`
+	QuotedParticipant string     `json:"quoted_participant,omitempty"`
+	RetrySafe         bool       `json:"retry_safe"`
+	ReconciledVia     string     `json:"reconciled_via,omitempty"`
+	ErrorCode         string     `json:"error_code,omitempty"`
+	SentAt            *time.Time `json:"sent_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // SendMediaResponse is returned by POST /api/send/media.
@@ -303,10 +469,11 @@ type HybridSearchRequest struct {
 	Query     string    `json:"query"`
 	Embedding []float32 `json:"embedding"`
 	ChatJID   string    `json:"chat_jid,omitempty"`
+	Sender    string    `json:"sender,omitempty"`
 	Limit     int       `json:"limit,omitempty"`
 }
 
-// SearchResultResponse is a single result from hybrid search.
+// SearchResultResponse is a single result from hybrid search (v1).
 type SearchResultResponse struct {
 	ID         string    `json:"id"`
 	ChatJID    string    `json:"chat_jid"`
@@ -318,10 +485,39 @@ type SearchResultResponse struct {
 	MatchType  string    `json:"match_type"`
 }
 
-// HybridSearchResponse is returned by POST /api/search.
+// HybridSearchResponse is returned by POST /api/search (v1).
 type HybridSearchResponse struct {
 	Results []SearchResultResponse `json:"results"`
 	Total   int                    `json:"total"`
+}
+
+// SearchResultResponseV2 is a single result from hybrid search (schema=v2).
+type SearchResultResponseV2 struct {
+	ID           string    `json:"id"`
+	AccountJID   string    `json:"account_jid"`
+	ChatJID      string    `json:"chat_jid"`
+	ChatAltJID   string    `json:"chat_alt_jid,omitempty"`
+	Sender       string    `json:"sender"`
+	SenderAltJID string    `json:"sender_alt_jid,omitempty"`
+	Content      string    `json:"content"`
+	Timestamp    time.Time `json:"timestamp"`
+	SenderName   string    `json:"sender_name"`
+	IsFromMe     bool      `json:"is_from_me"`
+	Revision     int       `json:"revision"`
+	IsRevoked    bool      `json:"is_revoked"`
+	OriginKind   string    `json:"origin_kind"`
+	OriginCaller string    `json:"origin_caller,omitempty"`
+	Score        float64   `json:"score"`
+	Snippet      string    `json:"snippet,omitempty"`
+	MatchType    string    `json:"match_type"`
+}
+
+// HybridSearchResponseV2 is returned by POST /api/search when schema=v2 is requested.
+type HybridSearchResponseV2 struct {
+	SchemaVersion int                      `json:"schema_version"`
+	Query         string                   `json:"query"`
+	Results       []SearchResultResponseV2 `json:"results"`
+	Total         int                      `json:"total"`
 }
 
 // ---- Chat topic search --------------------------------------------------

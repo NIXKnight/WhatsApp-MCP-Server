@@ -19,15 +19,19 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastmcp import Context, FastMCP
+from pydantic import StrictBool, StrictInt
 
 from whatsapp_mcp.models import (
     CheckResponse,
     MessageResponseEnvelope,
+    MessageResponseV2Envelope,
     MessagesResponse,
+    MessagesResponseV2,
     SendResponse,
+    SendResponseV2,
     validate_bridge_response,
 )
 
@@ -37,70 +41,312 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+async def execute_send_text(
+    bridge: BridgeClient,
+    *,
+    to: str,
+    text: str,
+    quoted_message_id: str | None = None,
+    quoted_participant: str | None = None,
+    mentions: list[str] | None = None,
+    idempotency_key: str | None = None,
+    strict_quote: bool = False,
+    expected_quoted_revision: int | None = None,
+    include_metadata: bool = False,
+    require_idempotency_and_strict_quote: bool = False,
+) -> str:
+    """Validate send parameters, invoke ``POST /api/send``, and validate response."""
+    if require_idempotency_and_strict_quote:
+        if idempotency_key is None or not idempotency_key.strip():
+            raise RuntimeError(
+                "An idempotency_key is required for this caller profile "
+                "(IDEMPOTENCY_KEY_REQUIRED)."
+            )
+        if not strict_quote:
+            raise RuntimeError(
+                "strict_quote cannot be disabled in the scoped-agent profile."
+            )
+    elif idempotency_key is not None and not idempotency_key.strip():
+        raise RuntimeError(
+            "Invalid idempotency_key format (INVALID_IDEMPOTENCY_KEY)."
+        )
+
+    if strict_quote and (quoted_message_id is None or not quoted_message_id.strip()):
+        raise RuntimeError("quoted_message_id is required when strict_quote=True.")
+
+    if expected_quoted_revision is not None:
+        if (
+            isinstance(expected_quoted_revision, bool)
+            or expected_quoted_revision < 1
+        ):
+            raise RuntimeError("expected_quoted_revision must be >= 1.")
+
+    payload: dict[str, Any] = {"to": to, "text": text}
+    if quoted_message_id:
+        payload["quotedMessageId"] = quoted_message_id
+    if quoted_participant:
+        payload["quotedParticipant"] = quoted_participant
+    if mentions:
+        payload["mentions"] = mentions
+    if idempotency_key is not None:
+        payload["idempotency_key"] = idempotency_key
+    if strict_quote:
+        payload["strict_quote"] = True
+    if expected_quoted_revision is not None:
+        payload["expected_quoted_revision"] = expected_quoted_revision
+
+    if include_metadata:
+        result = await bridge.post(
+            "/api/send",
+            json=payload,
+            params={"schema": "v2"},
+        )
+        response = validate_bridge_response(SendResponseV2, result)
+        return json.dumps(response.model_dump(mode="json", exclude_unset=True))
+
+    result = await bridge.post("/api/send", json=payload)
+    response = validate_bridge_response(SendResponse, result)
+    return json.dumps(response.model_dump(mode="json", exclude_unset=True))
+
+
+def register_send_message_tool(
+    mcp: FastMCP,
+    *,
+    require_idempotency_and_strict_quote: bool = False,
+) -> None:
+    """Register :func:`send_message` onto *mcp*.
+
+    Args:
+        mcp: The :class:`~fastmcp.FastMCP` server instance.
+        require_idempotency_and_strict_quote: In ``scoped-agent``, require ``quoted_message_id`` and ``idempotency_key`` and enforce ``strict_quote=True``.
+    """
+    if require_idempotency_and_strict_quote:
+
+        @mcp.tool
+        async def send_message(
+            ctx: Context,
+            to: str,
+            text: str,
+            quoted_message_id: str,
+            idempotency_key: str,
+            quoted_participant: str | None = None,
+            mentions: list[str] | None = None,
+            strict_quote: StrictBool = True,
+            expected_quoted_revision: StrictInt | None = None,
+            include_metadata: StrictBool = False,
+        ) -> str:
+            """Send a plain-text WhatsApp message to an individual contact (scoped-agent mode).
+
+            Requires non-blank ``quoted_message_id`` and ``idempotency_key`` and enforces ``strict_quote=True``. Set ``include_metadata=True`` to request the enriched ``SendResponseV2`` envelope.
+            """
+            bridge: BridgeClient = ctx.lifespan_context["bridge"]
+            return await execute_send_text(
+                bridge,
+                to=to,
+                text=text,
+                quoted_message_id=quoted_message_id,
+                quoted_participant=quoted_participant,
+                mentions=mentions,
+                idempotency_key=idempotency_key,
+                strict_quote=strict_quote,
+                expected_quoted_revision=expected_quoted_revision,
+                include_metadata=include_metadata,
+                require_idempotency_and_strict_quote=True,
+            )
+
+    else:
+
+        @mcp.tool
+        async def send_message(
+            ctx: Context,
+            to: str,
+            text: str,
+            quoted_message_id: str | None = None,
+            quoted_participant: str | None = None,
+            mentions: list[str] | None = None,
+            idempotency_key: str | None = None,
+            strict_quote: StrictBool = False,
+            expected_quoted_revision: StrictInt | None = None,
+            include_metadata: StrictBool = False,
+        ) -> str:
+            """Send a plain-text WhatsApp message to an individual contact.
+
+            The ``to`` field must be a phone number including country code
+            (e.g. ``923001234567``) or a full individual JID
+            (e.g. ``923001234567@s.whatsapp.net``).
+
+            Optionally quote or reply to an existing message by providing its ID
+            in ``quoted_message_id``.  Supply ``quoted_participant`` when the
+            quoted message sender is known but the message may not be in the
+            bridge store.
+
+            Args:
+                ctx: FastMCP context — provides ``ctx.lifespan_context["bridge"]``.
+                to: Recipient phone number with country code (e.g. ``923001234567``)
+                    or individual JID (e.g. ``923001234567@s.whatsapp.net``).
+                text: Message body to send.  Must be non-empty.
+                quoted_message_id: Message ID to quote. Required when ``strict_quote=True``.
+                quoted_participant: Optional JID (phone or LID) of the quoted
+                    message sender.  Required for quoting when the message is no
+                    longer in the bridge store.
+                mentions: Optional list of JIDs to tag in the message. Use
+                    phone JIDs (e.g. ``["923224387030@s.whatsapp.net"]``).
+                    The message text should contain matching ``@phone``
+                    placeholders (e.g. ``@923224387030``) for WhatsApp to
+                    render them as display names.
+                idempotency_key: Optional durable idempotency key for safe
+                    reconciliation and deduplication.
+                strict_quote: When ``True``, require the bridge to validate the
+                    quoted anchor strictly against stored state.
+                expected_quoted_revision: Optional revision number expected for
+                    the quoted message anchor (``>= 1``).
+                include_metadata: When ``True``, request ``schema=v2`` and
+                    return a validated ``SendResponseV2`` payload.
+
+            Returns:
+                JSON string with ``{"success": true, "message_id": "SENT1"}``
+                (or ``SendResponseV2`` when ``include_metadata=True``) on
+                success. Raises :class:`RuntimeError` on a bridge error or
+                invalid bridge response contract.
+            """
+            bridge: BridgeClient = ctx.lifespan_context["bridge"]
+            return await execute_send_text(
+                bridge,
+                to=to,
+                text=text,
+                quoted_message_id=quoted_message_id,
+                quoted_participant=quoted_participant,
+                mentions=mentions,
+                idempotency_key=idempotency_key,
+                strict_quote=strict_quote,
+                expected_quoted_revision=expected_quoted_revision,
+                include_metadata=include_metadata,
+                require_idempotency_and_strict_quote=False,
+            )
+
+
+def register_scoped_read_message_tools(mcp: FastMCP) -> None:
+    """Register scoped read-only message tools (:func:`get_message`, :func:`get_messages`)."""
+
+    # ------------------------------------------------------------------
+    # get_message
+    # ------------------------------------------------------------------
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    async def get_message(
+        ctx: Context,
+        message_id: str,
+        chat_jid: str,
+        include_metadata: StrictBool = False,
+    ) -> str:
+        """Retrieve one exact WhatsApp message from its actual chat.
+
+        Message IDs are scoped by chat, so both values are required. Use this
+        tool when an event supplies an exact ``message_id`` and ``chat_jid``.
+
+        Args:
+            ctx: FastMCP context.
+            message_id: Exact stored WhatsApp message ID.
+            chat_jid: Exact JID of the chat containing the message.
+            include_metadata: When ``True``, request ``schema=v2`` from the
+                bridge and return a validated ``MessageResponseV2`` object
+                (preserving ``mentioned_jids: null`` vs ``[]``).
+
+        Returns:
+            The nested ``MessageResponse`` (or ``MessageResponseV2`` when
+            ``include_metadata=True``) object as JSON after strict envelope
+            validation.
+        """
+        bridge: BridgeClient = ctx.lifespan_context["bridge"]
+        if include_metadata:
+            result = await bridge.get_message(
+                message_id=message_id,
+                chat_jid=chat_jid,
+                schema="v2",
+            )
+            response = validate_bridge_response(
+                MessageResponseV2Envelope, result
+            )
+            payload = response.message.model_dump(
+                mode="json", exclude_unset=True
+            )
+            payload["mentioned_jids"] = response.message.mentioned_jids
+            return json.dumps(payload)
+
+        result = await bridge.get_message(
+            message_id=message_id,
+            chat_jid=chat_jid,
+        )
+        response = validate_bridge_response(MessageResponseEnvelope, result)
+        return json.dumps(
+            response.message.model_dump(mode="json", exclude_unset=True)
+        )
+
+    # ------------------------------------------------------------------
+    # get_messages
+    # ------------------------------------------------------------------
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    async def get_messages(
+        ctx: Context,
+        jid: str,
+        limit: int = 20,
+        include_metadata: StrictBool = False,
+    ) -> str:
+        """Retrieve the most recent messages from a WhatsApp chat.
+
+        Messages are returned newest first. Individual and group JIDs are
+        supported.
+
+        Args:
+            ctx: FastMCP context.
+            jid: Full WhatsApp JID of the chat.  Individual contacts use the
+                form ``923001234567@s.whatsapp.net``; groups use
+                ``120363039783372408@g.us``.
+            limit: Maximum number of messages to return.  Defaults to 20.
+                Capped by the bridge at 500.
+            include_metadata: When ``True``, request ``schema=v2`` and return
+                a validated ``MessagesResponseV2`` envelope.
+
+        Returns:
+            A validated JSON ``MessagesResponse`` (or ``MessagesResponseV2``
+            when ``include_metadata=True``) envelope containing complete
+            message objects plus pagination metadata.
+        """
+        bridge: BridgeClient = ctx.lifespan_context["bridge"]
+        if include_metadata:
+            result = await bridge.get(
+                "/api/messages",
+                chat_jid=jid,
+                limit=limit,
+                schema="v2",
+            )
+            response = validate_bridge_response(MessagesResponseV2, result)
+            dumped = response.model_dump(mode="json", exclude_unset=True)
+            for idx, msg in enumerate(response.messages):
+                dumped["messages"][idx]["mentioned_jids"] = msg.mentioned_jids
+            return json.dumps(dumped)
+
+        result = await bridge.get(
+            "/api/messages",
+            chat_jid=jid,
+            limit=limit,
+        )
+        response = validate_bridge_response(MessagesResponse, result)
+        return json.dumps(response.model_dump(mode="json", exclude_unset=True))
+
+
 def register_message_tools(mcp: FastMCP) -> None:
     """Register all message tools onto *mcp*.
 
     Args:
         mcp: The :class:`~fastmcp.FastMCP` server instance.
     """
-
-    # ------------------------------------------------------------------
-    # send_message
-    # ------------------------------------------------------------------
-
-    @mcp.tool
-    async def send_message(
-        ctx: Context,
-        to: str,
-        text: str,
-        quoted_message_id: str | None = None,
-        quoted_participant: str | None = None,
-        mentions: list[str] | None = None,
-    ) -> str:
-        """Send a plain-text WhatsApp message to an individual contact.
-
-        The ``to`` field must be a phone number including country code
-        (e.g. ``923001234567``) or a full individual JID
-        (e.g. ``923001234567@s.whatsapp.net``).
-
-        Optionally quote or reply to an existing message by providing its ID
-        in ``quoted_message_id``.  Supply ``quoted_participant`` when the
-        quoted message sender is known but the message may not be in the bridge
-        store.
-
-        Args:
-            ctx: FastMCP context — provides ``ctx.lifespan_context["bridge"]``.
-            to: Recipient phone number with country code (e.g. ``923001234567``)
-                or individual JID (e.g. ``923001234567@s.whatsapp.net``).
-            text: Message body to send.  Must be non-empty.
-            quoted_message_id: Optional message ID to reply or quote.
-            quoted_participant: Optional JID (phone or LID) of the quoted
-                message sender.  Required for quoting when the message is no
-                longer in the bridge store.
-            mentions: Optional list of JIDs to tag in the message. Use
-                phone JIDs (e.g. ``["923224387030@s.whatsapp.net"]``).
-                The message text should contain matching ``@phone``
-                placeholders (e.g. ``@923224387030``) for WhatsApp to
-                render them as display names.
-
-        Returns:
-            JSON string with ``{"success": true, "message_id": "SENT1"}`` on
-            success. Raises :class:`RuntimeError` on a bridge error or invalid
-            bridge response contract.
-        """
-        bridge: BridgeClient = ctx.lifespan_context["bridge"]
-
-        payload: dict = {"to": to, "text": text}
-        if quoted_message_id:
-            payload["quotedMessageId"] = quoted_message_id
-        if quoted_participant:
-            payload["quotedParticipant"] = quoted_participant
-        if mentions:
-            payload["mentions"] = mentions
-
-        result = await bridge.post("/api/send", json=payload)
-        response = validate_bridge_response(SendResponse, result)
-        return json.dumps(response.model_dump(mode="json", exclude_unset=True))
+    register_send_message_tool(
+        mcp,
+        require_idempotency_and_strict_quote=False,
+    )
+    register_scoped_read_message_tools(mcp)
 
     # ------------------------------------------------------------------
     # check_new_messages
@@ -142,76 +388,6 @@ def register_message_tools(mcp: FastMCP) -> None:
         if not response.messages:
             return "No new messages."
 
-        return json.dumps(response.model_dump(mode="json", exclude_unset=True))
-
-    # ------------------------------------------------------------------
-    # get_message
-    # ------------------------------------------------------------------
-
-    @mcp.tool(annotations={"readOnlyHint": True})
-    async def get_message(
-        ctx: Context,
-        message_id: str,
-        chat_jid: str,
-    ) -> str:
-        """Retrieve one exact WhatsApp message from its actual chat.
-
-        Message IDs are scoped by chat, so both values are required. Use this
-        tool when an event supplies an exact ``message_id`` and ``chat_jid``.
-
-        Args:
-            ctx: FastMCP context.
-            message_id: Exact stored WhatsApp message ID.
-            chat_jid: Exact JID of the chat containing the message.
-
-        Returns:
-            The nested ``MessageResponse`` object as JSON after strict
-            ``MessageResponseEnvelope`` validation.
-        """
-        bridge: BridgeClient = ctx.lifespan_context["bridge"]
-        result = await bridge.get_message(
-            message_id=message_id,
-            chat_jid=chat_jid,
-        )
-        response = validate_bridge_response(MessageResponseEnvelope, result)
-        return json.dumps(
-            response.message.model_dump(mode="json", exclude_unset=True)
-        )
-
-    # ------------------------------------------------------------------
-    # get_messages
-    # ------------------------------------------------------------------
-
-    @mcp.tool(annotations={"readOnlyHint": True})
-    async def get_messages(
-        ctx: Context,
-        jid: str,
-        limit: int = 20,
-    ) -> str:
-        """Retrieve the most recent messages from a WhatsApp chat.
-
-        Messages are returned newest first. Individual and group JIDs are
-        supported.
-
-        Args:
-            ctx: FastMCP context.
-            jid: Full WhatsApp JID of the chat.  Individual contacts use the
-                form ``923001234567@s.whatsapp.net``; groups use
-                ``120363039783372408@g.us``.
-            limit: Maximum number of messages to return.  Defaults to 20.
-                Capped by the bridge at 500.
-
-        Returns:
-            A validated JSON ``MessagesResponse`` envelope containing complete
-            ``MessageResponse`` objects plus pagination metadata.
-        """
-        bridge: BridgeClient = ctx.lifespan_context["bridge"]
-        result = await bridge.get(
-            "/api/messages",
-            chat_jid=jid,
-            limit=limit,
-        )
-        response = validate_bridge_response(MessagesResponse, result)
         return json.dumps(response.model_dump(mode="json", exclude_unset=True))
 
     # ------------------------------------------------------------------

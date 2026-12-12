@@ -10,12 +10,10 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import TYPE_CHECKING
 
 from fastmcp import Context, FastMCP
 
-if TYPE_CHECKING:
-    from whatsapp_mcp.bridge_client import BridgeClient
+from whatsapp_mcp.bridge_client import BridgeClient, _encode_path_segment
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +59,7 @@ def register_contact_tools(mcp: FastMCP) -> None:
     async def get_contact(ctx: Context, jid: str) -> str:
         """Return metadata for a single WhatsApp contact by their JID.
 
-        Looks up the contact in the bridge SQLite store.  Returns a 404-style
+        Looks up the contact in the bridge's PostgreSQL store.  Returns a 404-style
         error message when the JID is not found.
 
         Args:
@@ -78,5 +76,6 @@ def register_contact_tools(mcp: FastMCP) -> None:
             returns an error.
         """
         bridge: BridgeClient = ctx.lifespan_context["bridge"]
-        result = await bridge.get(f"/api/contacts/{jid}")
+        encoded_jid = _encode_path_segment(jid)
+        result = await bridge.get(f"/api/contacts/{encoded_jid}")
         return json.dumps(result, indent=2)

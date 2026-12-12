@@ -27,6 +27,10 @@ const defaultAnalyzerTimeout = 180 * time.Second
 // configured on a non-loopback address.
 const NonLoopbackWarningToken = "bridge_config_non_loopback_BRIDGE_ADDR"
 
+// NonLoopbackScopedWarningToken is the fixed warning emitted when the dedicated
+// scoped listener is configured on a non-loopback address.
+const NonLoopbackScopedWarningToken = "bridge_config_non_loopback_BRIDGE_SCOPED_ADDR"
+
 // Media-retry worker defaults. The worker re-downloads non-audio media that was
 // requested on-demand and failed (download_attempts > 0). The poll interval is
 // itself the cross-cycle backoff between attempts — a 403/410 is usually a stale
@@ -80,6 +84,26 @@ type Config struct {
 	// MediaRetryBatchSize bounds how many retry-eligible rows a single cycle
 	// processes (env MEDIA_RETRY_BATCH_SIZE, default 10).
 	MediaRetryBatchSize int
+
+	// ScopedAddr is the optional TCP bind address for the dedicated scoped API
+	// listener (env BRIDGE_SCOPED_ADDR, default "" = disabled).
+	ScopedAddr string
+	// ScopedClientsFile is the optional JSON file defining bearer-authenticated
+	// scoped API callers (env BRIDGE_SCOPED_CLIENTS_FILE, default "" = disabled).
+	ScopedClientsFile string
+	// ScopedClients holds the validated scoped client records loaded from
+	// ScopedClientsFile. Never log TokenSHA256 values.
+	ScopedClients []ScopedClientConfig
+	// RequireAuth forces bearer authentication on the primary BRIDGE_ADDR
+	// listener as well (env BRIDGE_REQUIRE_AUTH, strict bool, default false).
+	RequireAuth bool
+	// CursorSecret is an optional explicit secret used to derive the HMAC key
+	// for event polling cursors (env BRIDGE_CURSOR_SECRET, default "" = DB-persisted
+	// random secret). Never log this value.
+	CursorSecret string
+	// EventRetentionDays enables optional periodic pruning of bridge_events older
+	// than this many days (env BRIDGE_EVENT_RETENTION_DAYS, default 0 = disabled).
+	EventRetentionDays int
 }
 
 // Load reads configuration from environment variables, applying defaults for
@@ -95,7 +119,14 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	requireAuth, err := parseRequireAuth(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
 	addr := getEnv("BRIDGE_ADDR", "127.0.0.1:8080")
+	scopedAddr := strings.TrimSpace(os.Getenv("BRIDGE_SCOPED_ADDR"))
+	scopedClientsFile := strings.TrimSpace(os.Getenv("BRIDGE_SCOPED_CLIENTS_FILE"))
+	cursorSecret := os.Getenv("BRIDGE_CURSOR_SECRET")
 	dataDir := getEnv("BRIDGE_DATA_DIR", "./data")
 	logLevelStr := getEnv("BRIDGE_LOG_LEVEL", "info")
 	embedderURL := getEnv("EMBEDDER_URL", "http://embedder:8000")
@@ -109,6 +140,14 @@ func Load() (*Config, error) {
 	logLevel, err := parseLogLevel(logLevelStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid BRIDGE_LOG_LEVEL %q: %w", logLevelStr, err)
+	}
+
+	var scopedClients []ScopedClientConfig
+	if scopedClientsFile != "" {
+		scopedClients, err = LoadScopedClientsFile(scopedClientsFile)
+		if err != nil {
+			return nil, fmt.Errorf("invalid BRIDGE_SCOPED_CLIENTS_FILE: %w", err)
+		}
 	}
 
 	absDataDir, err := filepath.Abs(dataDir)
@@ -135,6 +174,12 @@ func Load() (*Config, error) {
 		MediaRetryInterval:       getEnvDurationWithWarnings(os.Getenv, "MEDIA_RETRY_INTERVAL", defaultMediaRetryInterval, warnings),
 		MediaMaxDownloadAttempts: getEnvIntWithWarnings(os.Getenv, "MEDIA_MAX_DOWNLOAD_ATTEMPTS", defaultMediaMaxDownloadAttempts, warnings),
 		MediaRetryBatchSize:      getEnvIntWithWarnings(os.Getenv, "MEDIA_RETRY_BATCH_SIZE", defaultMediaRetryBatchSize, warnings),
+		ScopedAddr:               scopedAddr,
+		ScopedClientsFile:        scopedClientsFile,
+		ScopedClients:            scopedClients,
+		RequireAuth:              requireAuth,
+		CursorSecret:             cursorSecret,
+		EventRetentionDays:       getEnvNonNegIntWithWarnings(os.Getenv, "BRIDGE_EVENT_RETENTION_DAYS", 0, warnings),
 	}
 	cfg.Warnings = warnings.sorted()
 	return cfg, nil
@@ -164,13 +209,30 @@ func parseLogStatusRequests(getenv func(string) string) (bool, error) {
 	}
 }
 
+func parseRequireAuth(getenv func(string) string) (bool, error) {
+	switch getenv("BRIDGE_REQUIRE_AUTH") {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, errors.New("BRIDGE_REQUIRE_AUTH_invalid")
+	}
+}
+
 // NonLoopbackWarning returns a fixed, value-free warning token for a
 // non-loopback bind address, or an empty string for a loopback address.
 func NonLoopbackWarning(addr string) string {
-	if isLoopbackAddr(addr) {
+	return NonLoopbackWarningFor("BRIDGE_ADDR", addr)
+}
+
+// NonLoopbackWarningFor returns a fixed, value-free warning token for a
+// non-loopback bind address associated with envKey, or "" when loopback.
+func NonLoopbackWarningFor(envKey, addr string) string {
+	if addr == "" || isLoopbackAddr(addr) {
 		return ""
 	}
-	return NonLoopbackWarningToken
+	return "bridge_config_non_loopback_" + envKey
 }
 
 // isLoopbackAddr returns true when addr is bound to the loopback interface.
@@ -258,6 +320,19 @@ func getEnvIntWithWarnings(getenv func(string) string, key string, def int, warn
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
+		warnings.add("int", key)
+		return def
+	}
+	return n
+}
+
+func getEnvNonNegIntWithWarnings(getenv func(string) string, key string, def int, warnings warningCollector) int {
+	v := getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
 		warnings.add("int", key)
 		return def
 	}

@@ -13,7 +13,7 @@ import logging
 import os
 import random
 import time
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote
 
 import httpx
@@ -26,7 +26,7 @@ from tenacity import (
 
 logger = logging.getLogger(__name__)
 
-_BRIDGE_BASE_URL = os.getenv("BRIDGE_URL", "http://localhost:8080")
+_DEFAULT_BRIDGE_URL = "http://localhost:8080"
 _HEALTH_ATTEMPTS = 5
 _HEALTH_RETRY_DELAY_S = 2.0
 
@@ -34,6 +34,7 @@ _CONNECT_TIMEOUT = 5.0
 _READ_TIMEOUT = 30.0
 _WRITE_TIMEOUT = 30.0
 _POOL_TIMEOUT = 5.0
+_TELEMETRY_TIMEOUT = 2.0
 
 # Media analysis (frame sampling + audio transcription) on the bridge can run
 # for up to ~3 minutes; the default 30s read timeout would abort it.  Applied
@@ -45,8 +46,125 @@ _BRIDGE_TIMEOUT_MESSAGE = "Bridge request timed out."
 _BRIDGE_INVALID_RESPONSE_MESSAGE = "Bridge returned an invalid JSON response."
 
 
+def _status_variants(
+    code: str, statuses: tuple[int, ...], message: str
+) -> dict[tuple[int, str], str]:
+    """Allow only the documented initial and replay statuses for a send error."""
+    return {(status, code): message for status in statuses}
+
+
+_KNOWN_BRIDGE_ERRORS: dict[tuple[int, str], str] = {
+    (503, "DOWNLOAD_RETRY_PENDING"): (
+        "Media download is pending: the bridge could not fetch it this "
+        "moment and is retrying in the background. Try again shortly."
+    ),
+    (410, "MEDIA_PERMANENTLY_UNAVAILABLE"): (
+        "Media is permanently unavailable and cannot be re-downloaded."
+    ),
+    (503, "NOT_CONNECTED"): "WhatsApp not connected.",
+    (400, "INVALID_CURSOR"): "Invalid event cursor (INVALID_CURSOR).",
+    (409, "CURSOR_SCOPE_MISMATCH"): (
+        "Event cursor does not match the current account, filter, or "
+        "authorization scope (CURSOR_SCOPE_MISMATCH)."
+    ),
+    (410, "CURSOR_EXPIRED"): (
+        "Event cursor expired or fell outside retained feed bounds "
+        "(CURSOR_EXPIRED). Re-bootstrap at head or replay explicitly."
+    ),
+    (409, "IDEMPOTENCY_CONFLICT"): (
+        "Idempotency key already exists with a different request payload "
+        "(IDEMPOTENCY_CONFLICT)."
+    ),
+    (400, "IDEMPOTENCY_KEY_REQUIRED"): (
+        "An idempotency_key is required for this caller profile "
+        "(IDEMPOTENCY_KEY_REQUIRED)."
+    ),
+    (400, "INVALID_IDEMPOTENCY_KEY"): (
+        "Invalid idempotency_key format (INVALID_IDEMPOTENCY_KEY)."
+    ),
+    (409, "SEND_IN_PROGRESS"): (
+        "A send with this idempotency key is currently in progress "
+        "(SEND_IN_PROGRESS). Check get_send_status."
+    ),
+    **_status_variants(
+        "SEND_OUTCOME_UNKNOWN",
+        (409, 503, 504),
+        "Send outcome is uncertain and quarantined (SEND_OUTCOME_UNKNOWN). "
+        "Do not blindly resend; check get_send_status.",
+    ),
+    **_status_variants(
+        "SEND_TIMEOUT",
+        (409, 502, 503, 504),
+        "Send timed out with uncertain outcome and is quarantined (SEND_TIMEOUT). "
+        "Do not blindly resend; check get_send_status.",
+    ),
+    **_status_variants(
+        "RECIPIENT_NOT_ON_WHATSAPP",
+        (400, 404, 502),
+        "Recipient is not registered on WhatsApp (RECIPIENT_NOT_ON_WHATSAPP).",
+    ),
+    **_status_variants(
+        "SEND_REJECTED",
+        (400, 502),
+        "WhatsApp rejected the send request (SEND_REJECTED).",
+    ),
+    **_status_variants(
+        "SEND_FAILED", (500, 502), "Bridge send attempt failed (SEND_FAILED)."
+    ),
+    **_status_variants(
+        "INVALID_JID", (400, 502), "Invalid WhatsApp JID format (INVALID_JID)."
+    ),
+    **_status_variants(
+        "INVALID_REQUEST",
+        (400, 502),
+        "Invalid bridge request parameters (INVALID_REQUEST).",
+    ),
+    (404, "SEND_INTENT_NOT_FOUND"): (
+        "No send intent found for the supplied idempotency key "
+        "(SEND_INTENT_NOT_FOUND)."
+    ),
+    (404, "QUOTE_NOT_FOUND"): (
+        "Quoted message anchor was not found in the target chat "
+        "(QUOTE_NOT_FOUND)."
+    ),
+    (409, "QUOTE_REVOKED"): (
+        "Quoted message anchor has been revoked and cannot be replied to "
+        "(QUOTE_REVOKED)."
+    ),
+    (409, "QUOTE_REVISION_MISMATCH"): (
+        "Quoted message revision does not match expected_quoted_revision "
+        "(QUOTE_REVISION_MISMATCH)."
+    ),
+    (409, "QUOTE_PARTICIPANT_MISMATCH"): (
+        "Quoted participant does not match the stored anchor message "
+        "(QUOTE_PARTICIPANT_MISMATCH)."
+    ),
+    (401, "UNAUTHORIZED"): "Bridge authentication failed (UNAUTHORIZED).",
+    (403, "OPERATION_FORBIDDEN"): (
+        "Operation is not permitted for this caller profile "
+        "(OPERATION_FORBIDDEN)."
+    ),
+    (403, "CHAT_FORBIDDEN"): (
+        "Requested chat is outside this caller profile's authorized scope "
+        "(CHAT_FORBIDDEN)."
+    ),
+    (403, "ACCOUNT_SCOPE_MISMATCH"): (
+        "Connected WhatsApp account does not match this caller profile's "
+        "authorized account (ACCOUNT_SCOPE_MISMATCH)."
+    ),
+    (429, "RATE_LIMITED"): "Bridge send rate limit exceeded (RATE_LIMITED).",
+}
+
+
 class BridgeUnavailableError(RuntimeError):
     """Raised when the Go WhatsApp bridge cannot be reached."""
+
+
+def _encode_path_segment(value: str) -> str:
+    """Encode a single segment, including dot segments that HTTPX normalizes."""
+    if value in (".", ".."):
+        return "%2E" * len(value)
+    return quote(value, safe="")
 
 
 def _http_status_message(status: int) -> str:
@@ -60,7 +178,7 @@ def _http_status_message(status: int) -> str:
     return "Bridge request failed with an unexpected HTTP status."
 
 
-def _bridge_error_code(response: httpx.Response) -> str:
+def _bridge_error_code(response: httpx.Response) -> str | None:
     """Extract the bridge's machine-readable error ``code`` from a response.
 
     The bridge returns a structured JSON envelope for every error response::
@@ -68,23 +186,23 @@ def _bridge_error_code(response: httpx.Response) -> str:
         {"error": "<human message>", "code": "<MACHINE_CODE>"}
 
     Parsing is defensive: a non-JSON body, a JSON body that is not an object,
-    or a missing/non-string ``code`` all yield an empty string rather than
+    or a missing/non-string ``code`` all yield ``None`` rather than
     raising, so callers can fall back to status-only handling.
 
     Args:
         response: The error response carried by an ``httpx.HTTPStatusError``.
 
     Returns:
-        The ``code`` string if present and well-formed, otherwise ``""``.
+        The ``code`` string if present and well-formed, otherwise ``None``.
     """
     try:
         body = response.json()
-    except (ValueError, TypeError):
-        return ""
+    except (ValueError, TypeError, RecursionError):
+        return None
     if not isinstance(body, dict):
-        return ""
-    code = body.get("code", "")
-    return code if isinstance(code, str) else ""
+        return None
+    code = body.get("code")
+    return code if isinstance(code, str) else None
 
 
 class BridgeClient:
@@ -103,10 +221,33 @@ class BridgeClient:
         await client.close()
     """
 
-    def __init__(self, base_url: str = _BRIDGE_BASE_URL) -> None:
-        self._base_url = base_url
+    def __init__(
+        self,
+        base_url: str | None = None,
+        auth_token: str | None = None,
+    ) -> None:
+        resolved_url = (
+            base_url
+            if base_url is not None
+            else os.getenv("BRIDGE_URL", _DEFAULT_BRIDGE_URL)
+        )
+        resolved_token = (
+            auth_token
+            if auth_token is not None
+            else os.getenv("BRIDGE_AUTH_TOKEN", "")
+        )
+        if any(ord(c) < 32 or ord(c) == 127 for c in resolved_token):
+            raise ValueError("Invalid BRIDGE_AUTH_TOKEN format.")
+        resolved_token = resolved_token.strip()
+        headers: dict[str, str] = {}
+        if resolved_token:
+            headers["Authorization"] = f"Bearer {resolved_token}"
+
+        self._base_url = resolved_url
+        self._has_auth_token = bool(resolved_token)
         self._client = httpx.AsyncClient(
-            base_url=base_url,
+            base_url=resolved_url,
+            headers=headers,
             timeout=httpx.Timeout(
                 connect=_CONNECT_TIMEOUT,
                 read=_READ_TIMEOUT,
@@ -131,15 +272,13 @@ class BridgeClient:
             BridgeUnavailableError: If the bridge is not reachable after all
                 attempts are exhausted.
         """
-        last_exc: Exception | None = None
         for attempt in range(1, _HEALTH_ATTEMPTS + 1):
             try:
                 resp = await self._client.get("/api/status")
                 resp.raise_for_status()
                 logger.info("Bridge health check passed on attempt %d.", attempt)
                 return
-            except (httpx.RequestError, httpx.HTTPStatusError) as exc:
-                last_exc = exc
+            except (httpx.RequestError, httpx.HTTPStatusError):
                 logger.warning(
                     "Bridge health check attempt %d/%d failed.",
                     attempt,
@@ -150,7 +289,7 @@ class BridgeClient:
 
         raise BridgeUnavailableError(
             f"Go WhatsApp bridge is unavailable after {_HEALTH_ATTEMPTS} attempts."
-        ) from last_exc
+        ) from None
 
     async def close(self) -> None:
         """Close the underlying httpx connection pool."""
@@ -221,22 +360,28 @@ class BridgeClient:
         try:
             return await self._get_raw(path, clean_params)
         except httpx.HTTPStatusError as exc:
-            raise self._translate_http_error(exc, path) from exc
-        except httpx.TimeoutException as exc:
-            raise RuntimeError(_BRIDGE_TIMEOUT_MESSAGE) from exc
-        except httpx.RequestError as exc:
-            raise RuntimeError(_BRIDGE_UNAVAILABLE_MESSAGE) from exc
-        except ValueError as exc:
-            raise RuntimeError(_BRIDGE_INVALID_RESPONSE_MESSAGE) from exc
+            self._raise_http_error(exc, path)
+        except httpx.TimeoutException:
+            raise RuntimeError(_BRIDGE_TIMEOUT_MESSAGE) from None
+        except httpx.RequestError:
+            raise RuntimeError(_BRIDGE_UNAVAILABLE_MESSAGE) from None
+        except (ValueError, TypeError, RecursionError):
+            raise RuntimeError(_BRIDGE_INVALID_RESPONSE_MESSAGE) from None
+
+    def _raise_http_error(self, exc: httpx.HTTPStatusError, path: str) -> NoReturn:
+        """Suppress the URL-bearing status error even if translation itself fails."""
+        try:
+            error = self._translate_http_error(exc, path)
+        except Exception:
+            error = RuntimeError(_BRIDGE_INVALID_RESPONSE_MESSAGE)
+        raise error from None
 
     def _translate_http_error(
         self, exc: httpx.HTTPStatusError, path: str
     ) -> RuntimeError:
         """Map a bridge HTTP error to a precise, caller-facing RuntimeError.
 
-        The bridge overloads HTTP 503 for two unrelated conditions, so status
-        alone is ambiguous.  Disambiguation is driven by the structured ``code``
-        field in the bridge's JSON error envelope:
+        Match both status and structured ``code`` because different failures share a status and a replay can return a different status for the same send error. Examples:
 
         * ``NOT_CONNECTED`` (503) — the WhatsApp session is genuinely down.
         * ``DOWNLOAD_RETRY_PENDING`` (503) — a *transient* media-download miss;
@@ -258,23 +403,17 @@ class BridgeClient:
         status = exc.response.status_code
         code = _bridge_error_code(exc.response)
 
-        if status == 503 and code == "DOWNLOAD_RETRY_PENDING":
-            return RuntimeError(
-                "Media download is pending: the bridge could not fetch it this "
-                "moment and is retrying in the background. Try again shortly."
-            )
-        if status == 410 and code == "MEDIA_PERMANENTLY_UNAVAILABLE":
-            return RuntimeError(
-                "Media is permanently unavailable and cannot be re-downloaded."
-            )
-        if status == 503 and code == "NOT_CONNECTED":
-            return RuntimeError("WhatsApp not connected.")
+        if code is not None:
+            known = _KNOWN_BRIDGE_ERRORS.get((status, code))
+            if known is not None:
+                return RuntimeError(known)
         return RuntimeError(_http_status_message(status))
 
     async def _post_raw(
         self,
         path: str,
         json: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
         timeout: httpx.Timeout | None = None,
     ) -> Any:
         """Execute a POST without the inter-send throttle.  Never retried.
@@ -287,6 +426,7 @@ class BridgeClient:
         Args:
             path: URL path relative to the bridge base URL.
             json: Request body serialised as JSON.
+            params: Optional query string parameters (``None`` values stripped).
             timeout: Optional per-request timeout override.  When ``None`` the
                 client's default timeout applies.  Used by long-running
                 endpoints (e.g. media analysis) that exceed the default read
@@ -297,30 +437,40 @@ class BridgeClient:
 
         Raises:
             RuntimeError: On connection failure, non-2xx HTTP status, or
-                request timeout.  HTTP errors are disambiguated by the bridge's
-                ``code`` field: ``NOT_CONNECTED`` (503) -> "WhatsApp not
-                connected."; ``DOWNLOAD_RETRY_PENDING`` (503) -> a transient
-                media-pending message; ``MEDIA_PERMANENTLY_UNAVAILABLE`` (410)
-                -> a permanent-media message. Unrecognized codes yield only a
-                fixed HTTP status-class message.
+                request timeout.  Known structured bridge error codes are
+                mapped to fixed caller-facing messages without leaking response
+                bodies, hostnames, paths, or credentials.
         """
+        clean_params = (
+            {k: v for k, v in params.items() if v is not None}
+            if params is not None
+            else None
+        )
         try:
+            kwargs: dict[str, Any] = {"json": json}
+            if clean_params:
+                kwargs["params"] = clean_params
             if timeout is not None:
-                resp = await self._client.post(path, json=json, timeout=timeout)
-            else:
-                resp = await self._client.post(path, json=json)
+                kwargs["timeout"] = timeout
+            resp = await self._client.post(path, **kwargs)
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise self._translate_http_error(exc, path) from exc
-        except httpx.TimeoutException as exc:
-            raise RuntimeError(_BRIDGE_TIMEOUT_MESSAGE) from exc
-        except httpx.RequestError as exc:
-            raise RuntimeError(_BRIDGE_UNAVAILABLE_MESSAGE) from exc
-        except ValueError as exc:
-            raise RuntimeError(_BRIDGE_INVALID_RESPONSE_MESSAGE) from exc
+            self._raise_http_error(exc, path)
+        except httpx.TimeoutException:
+            raise RuntimeError(_BRIDGE_TIMEOUT_MESSAGE) from None
+        except httpx.RequestError:
+            raise RuntimeError(_BRIDGE_UNAVAILABLE_MESSAGE) from None
+        except (ValueError, TypeError, RecursionError):
+            raise RuntimeError(_BRIDGE_INVALID_RESPONSE_MESSAGE) from None
 
-    async def post(self, path: str, json: dict[str, Any] | None = None) -> Any:
+    async def post(
+        self,
+        path: str,
+        json: dict[str, Any] | None = None,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
         """Perform a throttled POST against the bridge.  Never retried.
 
         Enforces the randomized 2-7 second inter-send delay before issuing the
@@ -331,6 +481,7 @@ class BridgeClient:
         Args:
             path: URL path relative to the bridge base URL (e.g. ``/api/send``).
             json: Request body serialised as JSON.
+            params: Optional query string parameters (e.g. ``{"schema": "v2"}``).
 
         Returns:
             Parsed JSON response body (dict, list, or scalar).
@@ -339,7 +490,7 @@ class BridgeClient:
             RuntimeError: On connection failure or on a non-2xx HTTP status code.
         """
         await self._throttle_send()
-        return await self._post_raw(path, json=json)
+        return await self._post_raw(path, json=json, params=params)
 
     async def post_multipart(self, path: str, data: dict[str, Any], files: dict[str, Any]) -> Any:
         """Perform a multipart/form-data POST request.  Never retried.
@@ -365,19 +516,64 @@ class BridgeClient:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
-            raise self._translate_http_error(exc, path) from exc
-        except httpx.TimeoutException as exc:
-            raise RuntimeError(_BRIDGE_TIMEOUT_MESSAGE) from exc
-        except httpx.RequestError as exc:
-            raise RuntimeError(_BRIDGE_UNAVAILABLE_MESSAGE) from exc
-        except ValueError as exc:
-            raise RuntimeError(_BRIDGE_INVALID_RESPONSE_MESSAGE) from exc
+            self._raise_http_error(exc, path)
+        except httpx.TimeoutException:
+            raise RuntimeError(_BRIDGE_TIMEOUT_MESSAGE) from None
+        except httpx.RequestError:
+            raise RuntimeError(_BRIDGE_UNAVAILABLE_MESSAGE) from None
+        except (ValueError, TypeError, RecursionError):
+            raise RuntimeError(_BRIDGE_INVALID_RESPONSE_MESSAGE) from None
 
     # ------------------------------------------------------------------
     # Typed endpoint wrappers
     # ------------------------------------------------------------------
 
-    async def get_message(self, message_id: str, chat_jid: str) -> Any:
+    async def get_identity(self) -> Any:
+        """Fetch connected WhatsApp account identity via ``GET /api/identity``."""
+        return await self.get("/api/identity")
+
+    async def get_events_head(
+        self,
+        chat_jids: list[str] | None = None,
+        include_history: bool = False,
+    ) -> Any:
+        """Bootstrap an event cursor at head via ``GET /api/events/head``."""
+        params: dict[str, Any] = {
+            "include_history": "true" if include_history else "false",
+        }
+        if chat_jids:
+            params["chat_jids"] = ",".join(chat_jids)
+        return await self.get("/api/events/head", **params)
+
+    async def poll_events(
+        self,
+        cursor: str,
+        limit: int = 50,
+        chat_jids: list[str] | None = None,
+        include_history: bool = False,
+    ) -> Any:
+        """Poll committed bridge events after *cursor* via ``GET /api/events``."""
+        params: dict[str, Any] = {
+            "cursor": cursor,
+            "limit": limit,
+            "include_history": "true" if include_history else "false",
+        }
+        if chat_jids:
+            params["chat_jids"] = ",".join(chat_jids)
+        return await self.get("/api/events", **params)
+
+    async def get_send_status(self, idempotency_key: str) -> Any:
+        """Fetch send intent status via ``GET /api/send/status/{key}``."""
+        encoded_key = _encode_path_segment(idempotency_key)
+        return await self.get(f"/api/send/status/{encoded_key}")
+
+    async def get_message(
+        self,
+        message_id: str,
+        chat_jid: str,
+        *,
+        schema: str | None = None,
+    ) -> Any:
         """Fetch one exact-message envelope from the bridge.
 
         The message ID is encoded as one path segment so reserved characters
@@ -387,15 +583,32 @@ class BridgeClient:
         Args:
             message_id: Exact stored WhatsApp message ID.
             chat_jid: Exact chat JID containing the message.
+            schema: Optional schema version (e.g. ``"v2"``).
 
         Returns:
-            Parsed JSON for the bridge's ``MessageResponseEnvelope`` contract.
+            Parsed JSON for the bridge's message envelope contract.
         """
-        encoded_id = quote(message_id, safe="")
+        encoded_id = _encode_path_segment(message_id)
+        params: dict[str, Any] = {"chat_jid": chat_jid}
+        if schema is not None:
+            params["schema"] = schema
         return await self.get(
             f"/api/messages/{encoded_id}",
-            chat_jid=chat_jid,
+            **params,
         )
+
+    async def get_messages(
+        self,
+        chat_jid: str,
+        limit: int = 20,
+        *,
+        schema: str | None = None,
+    ) -> Any:
+        """Fetch recent messages for one chat via ``GET /api/messages``."""
+        params: dict[str, Any] = {"chat_jid": chat_jid, "limit": limit}
+        if schema is not None:
+            params["schema"] = schema
+        return await self.get("/api/messages", **params)
 
     async def search(
         self,
@@ -403,32 +616,31 @@ class BridgeClient:
         chat_jid: str | None = None,
         sender: str | None = None,
         limit: int = 20,
+        *,
+        schema: str | None = None,
     ) -> Any:
         """Hybrid (RRF) message search via ``POST /api/search``.
 
-        Routes through the bridge's hybrid search endpoint (full-text +
-        optional vector RRF), never a direct database connection.  No embedding
-        is supplied, so the bridge performs a full-text/lexical search.
+        The bridge embeds ``query`` itself when vector search is available and combines vector and full-text results using reciprocal rank fusion.
 
         Args:
             query: Natural-language / keyword search string.  Required.
             chat_jid: Optional JID to restrict the search to a single chat.
-            sender: Optional sender JID filter.  Forwarded to the bridge for
-                forward-compatibility; the bridge ignores fields it does not
-                yet support.
-            limit: Maximum results (bridge clamps to 1-100, default 20).
+            sender: Optional sender JID filter, not an authorization control.
+            limit: Maximum results (default 20). The bridge uses 20 for
+                nonpositive values and caps results at 100.
+            schema: Optional schema version (e.g. ``"v2"``).
 
         Returns:
-            Parsed JSON: ``{"results": [...], "total": N}`` where each result
-            has ``id``, ``chat_jid``, ``content``, ``timestamp``,
-            ``sender_name``, ``score``, ``snippet``, ``match_type``.
+            Parsed JSON matching the requested schema version.
         """
         body: dict[str, Any] = {"query": query, "limit": limit}
         if chat_jid:
             body["chat_jid"] = chat_jid
         if sender:
             body["sender"] = sender
-        return await self._post_raw("/api/search", json=body)
+        params = {"schema": schema} if schema is not None else None
+        return await self._post_raw("/api/search", json=body, params=params)
 
     async def send_reaction(
         self,
@@ -608,6 +820,12 @@ class BridgeClient:
                     "success": success,
                     "error_msg": error_msg,
                 },
+                timeout=httpx.Timeout(
+                    connect=_TELEMETRY_TIMEOUT,
+                    read=_TELEMETRY_TIMEOUT,
+                    write=_TELEMETRY_TIMEOUT,
+                    pool=_TELEMETRY_TIMEOUT,
+                ),
             )
         except Exception:  # noqa: BLE001 — telemetry must never propagate.
             logger.debug("Telemetry record_tool_call failed (ignored).")

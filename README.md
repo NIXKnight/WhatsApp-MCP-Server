@@ -15,7 +15,7 @@ L1  External Edge
 L2  Capture & Gateway
     bridge/client/        event handler, QR auth, send
     bridge/connection/    state machine, keepalive, backoff
-    bridge/api/           26-route HTTP API (chi router)
+    bridge/api/           30-route HTTP API (chi router + optional scoped listener)
     bridge/media/         upload, download, OGG/Opus analysis
     bridge/indexer/       URL/link extraction
     bridge/config/        env-based configuration
@@ -24,13 +24,13 @@ L2  Capture & Gateway
 
 L3  Persistence & Enrichment
     bridge/store/         PostgreSQL read/write via pgx pool
-    bridge/migrations/    12 golang-migrate pairs through 000013 (000001, 000003-000013; no 000002)
+    bridge/migrations/    13 golang-migrate pairs through 000014 (000001, 000003-000014; no 000002)
     bridge/mediaretry/    media re-download (retry) worker
     embedder/             poll worker + on-demand /embed server
     transcriber/          poll worker + on-demand /analyze server
 
 L4  Tool / Contract
-    mcp-server/           Python FastMCP: 21 tools, stdio/SSE/HTTP
+    mcp-server/           Python FastMCP: 24 tools (legacy) / scoped profiles, stdio/SSE/HTTP
 
 L5  Intelligence & Control
     Claude Code / Desktop / any MCP client  (external)
@@ -111,8 +111,8 @@ Claude / MCP client  (L5)
 
 | Component | Layer | Role |
 |---|---|---|
-| `bridge/` | L2 / L3 | Go bridge: QR auth, event capture, 26-route HTTP API, 12 historical migration pairs (`001`, `003`–`013`; no `002`), single-writer PostgreSQL store, hybrid FTS + pgvector RRF search |
-| `mcp-server/` | L4 | Python FastMCP server: 21 tools, stdio / SSE / streamable-HTTP, per-tool telemetry middleware |
+| `bridge/` | L2 / L3 | Go bridge: QR auth, event capture, 30-route HTTP API (plus optional scoped listener), 13 migration pairs (`001`, `003`–`014`; no `002`), single-writer PostgreSQL store, commit-ordered event feed, hybrid FTS + pgvector RRF search |
+| `mcp-server/` | L4 | Python FastMCP server: 24 tools in `legacy` profile (5 in `scoped-readonly`, 8 in `scoped-agent`), stdio / SSE / streamable-HTTP, per-tool telemetry in `legacy` only |
 | `embedder/` | L3 | Poll worker + on-demand HTTP server: embeds messages into `vector(384)` using `paraphrase-multilingual-MiniLM-L12-v2` |
 | `transcriber/` | L3 | Poll worker + on-demand HTTP server: transcribes voice notes via whisper.cpp, on-demand video frame extraction via ffmpeg |
 | `dashboard/` | L6 | Read-only FastAPI + HTMX ops view, Tailwind v3.4 / Tremor design language, dark/light toggle, self-hosted FontAwesome |
@@ -163,6 +163,8 @@ docker compose run --rm --no-deps -e BRIDGE_MANAGED=false -e BRIDGE_LOG_LEVEL=in
 
 Exact `BRIDGE_MANAGED=false` preserves child `BridgeHoldExit=78`, so `docker compose run` reports a pairing timeout or hold instead of converting it to success. Scan the QR privately, wait for successful pairing, then stop the foreground run normally. Never use debug logging, detach the pairing run, redirect or capture its output, paste the QR, or expose it in a shared terminal, CI log, screen recording, or support transcript. Treat the QR as temporary authentication material and clear private terminal scrollback according to operator policy. Skip this foreground step if retained bridge state is already paired.
 
+**Security:** `docker-compose.yml` publishes unauthenticated `legacy` MCP on `0.0.0.0:3000`. Leaving the bridge port unpublished does not make the MCP listener private. For unattended profiles, bind the host port to loopback (`127.0.0.1:3000:3000`), use `stdio`, or allow access only through authenticated ingress.
+
 Then start the managed bridge and remaining services:
 
 ```bash
@@ -171,7 +173,7 @@ docker compose up -d embedder transcriber mcp-server dashboard
 docker compose ps
 ```
 
-Each service joins the default Compose network; MCP, transcriber, and dashboard reach the bridge as `http://bridge:8080`. The unauthenticated bridge API has no published host port. Managed bridge execution never requests or prints a QR. Its signal-forwarding entrypoint maps child hold status 78 to container status 0 only for exact `BRIDGE_MANAGED=true`, preventing `restart: on-failure` loops; other child statuses retain their existing behavior.
+Each service joins the default Compose network; MCP, transcriber, and dashboard reach the bridge as `http://bridge:8080`. The bridge API is unauthenticated by default and has no published host port. Managed bridge execution never requests or prints a QR. Its signal-forwarding entrypoint maps child hold status 78 to container status 0 only for exact `BRIDGE_MANAGED=true`, preventing `restart: on-failure` loops; other child statuses retain their existing behavior.
 
 For a separately approved shutdown, stop consumers before the bridge and PostgreSQL:
 
@@ -241,7 +243,7 @@ All bridge settings are read from environment variables at startup.
 | Variable | Default | Description |
 |---|---|---|
 | `DATABASE_URL` | (required) | PostgreSQL DSN. Example: `postgres://user:pass@localhost:5432/whatsapp?sslmode=disable` |
-| `BRIDGE_ADDR` | `127.0.0.1:8080` | HTTP bind address. Warning logged if not loopback — the API has no auth. |
+| `BRIDGE_ADDR` | `127.0.0.1:8080` | Primary HTTP listener. Warns on non-loopback binds. Requests without `Authorization` have trusted legacy access unless `BRIDGE_REQUIRE_AUTH=true`; bearer requests always require a valid scoped token. |
 | `BRIDGE_DATA_DIR` | `./data` | Directory for downloaded media files. |
 | `BRIDGE_LOG_LEVEL` | `info` | Log verbosity: `debug`, `info`, `warn`, `error`. |
 | `BRIDGE_LOG_STATUS_REQUESTS` | `true` | Exact lowercase `true`/`false`. When `false`, suppress successful `GET /api/status` access records only; errors, non-GET requests, and all other paths remain logged. |
@@ -252,6 +254,11 @@ All bridge settings are read from environment variables at startup.
 | `MEDIA_MAX_DOWNLOAD_ATTEMPTS` | `3` | Attempts before a row is marked permanently failed. |
 | `MEDIA_RETRY_BATCH_SIZE` | `10` | Rows retried per cycle. |
 | `BRIDGE_MANAGED` | `false` | Exact lowercase `true`/`false`; managed mode never emits pairing QR output. |
+| `BRIDGE_SCOPED_ADDR` | (disabled) | Optional dedicated TCP bind address for the bearer-authenticated scoped listener (10 scoped routes only). |
+| `BRIDGE_SCOPED_CLIENTS_FILE` | (disabled) | Optional scoped client JSON file. Each client needs a unique `token_sha256` digest, a required `allowed_account_jid` pin, and explicit chat and operation grants. |
+| `BRIDGE_REQUIRE_AUTH` | `false` | Exact lowercase `true`/`false`; when `true`, requires bearer authentication on `BRIDGE_ADDR` too. |
+| `BRIDGE_CURSOR_SECRET` | (DB-persisted random) | Optional explicit HMAC secret input for signing `/api/events` cursors. |
+| `BRIDGE_EVENT_RETENTION_DAYS` | `0` | Non-negative integer; `0` retains `bridge_events` indefinitely, `>0` enables hourly prefix pruning. |
 
 ---
 
@@ -266,12 +273,14 @@ All bridge settings are read from environment variables at startup.
 | `WORKSPACE_DIR` | `/workspace` | Container path of the shared workspace mount. |
 | `WORKSPACE_HOST_PATH` | (unset) | Host path corresponding to `WORKSPACE_DIR`; used to translate file paths for `send_media`. |
 | `LOG_LEVEL` | `INFO` | Python log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
+| `MCP_PROFILE` | `legacy` | Tool profile: `legacy` (24 tools), `scoped-readonly` (5 read-only preview tools), or `scoped-agent` (8 scoped tools). |
+| `BRIDGE_AUTH_TOKEN` | (unset) | Authenticates the MCP server to the bridge, not incoming MCP clients. Required for `scoped-readonly` and `scoped-agent`; use trusted stdio, loopback-only binding, or authenticated ingress. |
 
 ---
 
 ## MCP Tools
 
-21 tools across five modules (`mcp-server/src/whatsapp_mcp/tools/`): messages.py:11, groups.py:4, media.py:3, contacts.py:2, search.py:1.
+24 tools across six modules (`mcp-server/src/whatsapp_mcp/tools/`) in the default `legacy` profile: messages.py:11, groups.py:4, events.py:3, media.py:3, contacts.py:2, search.py:1. Opt-in profiles expose 5 read-only tools (`scoped-readonly`) or 8 scoped tools (`scoped-agent`).
 
 | Tool | Module | Description |
 |---|---|---|
@@ -295,16 +304,22 @@ All bridge settings are read from environment variables at startup.
 | `analyze_media` | media | Sample video frames (ffmpeg) + transcribe audio (Whisper); returns frame paths + transcript |
 | `list_contacts` | contacts | Return all contacts from the bridge store |
 | `get_contact` | contacts | Metadata for a single contact by JID |
-| `semantic_search` | search | Hybrid (full-text + vector RRF) message search; query is embedded at query time by the bridge |
+| `semantic_search` | search | Hybrid (full-text + vector RRF) message search; supports optional `include_metadata=True` (`schema=v2`) |
+| `get_self_identity` | events | Connected account phone/LID JIDs and verified self aliases |
+| `poll_events` | events | Bootstrap at feed head or poll commit-ordered bridge events after a signed cursor |
+| `get_send_status` | events | Query durable send intent status (`pending`, `confirmed`, `failed`, `unknown`) by idempotency key |
 
 ---
 
 ## Bridge HTTP API
 
-26 routes registered in `bridge/api/server.go`, including exact-message lookup. The API binds to `127.0.0.1:8080` by default. It has **no authentication** and must not be exposed off-host.
+30 routes registered in `bridge/api/server.go`, including identity, commit-ordered event polling, send status, and exact-message lookup. The primary `BRIDGE_ADDR` listener binds to `127.0.0.1:8080` by default, with opt-in scoped bearer authentication, a dedicated 10-route `BRIDGE_SCOPED_ADDR` listener, and `?schema=v2` opt-in contracts.
 
 ```
 GET    /api/status
+GET    /api/identity
+GET    /api/events/head
+GET    /api/events
 GET    /api/messages
 GET    /api/messages/{id}
 GET    /api/messages/{id}/context
@@ -325,7 +340,8 @@ POST   /api/check/triggers
 POST   /api/download         (200 on hit; 410 MEDIA_PERMANENTLY_UNAVAILABLE terminal / 503 DOWNLOAD_RETRY_PENDING transient; records a download attempt)
 POST   /api/telemetry/tool
 POST   /api/media/analyze    (190s route timeout; proxies L3 transcriber)
-POST   /api/send             (rate-limited: ~2/s sustained, burst 5)
+POST   /api/send             (rate-limited: ~2/s sustained, burst 5; supports idempotency_key, strict_quote, ?schema=v2)
+GET    /api/send/status/{key}
 POST   /api/send/media       (rate-limited)
 POST   /api/send/reaction    (rate-limited)
 POST   /api/send/edit        (rate-limited)
@@ -340,7 +356,7 @@ POST   /api/send/revoke      (rate-limited)
 
 PostgreSQL 17 with the `pgvector` extension is the single source of truth. The bridge runs [golang-migrate](https://github.com/golang-migrate/migrate) migrations at startup automatically.
 
-Migrations: 12 historical pairs — `bridge/migrations/000001`, `000003`–`000013` (`001`, `003`–`013`; no `002`). Migrations `000011`–`000013` remain unchanged for compatibility with existing version-013 databases; their legacy notification, ordering, and outbound-origin schema is inert and has no runtime delivery, origin tracking, or pruning. No down migration, database cleanup, or state deletion is performed by this removal.
+Migrations: 13 pairs — `bridge/migrations/000001`, `000003`–`000014` (`001`, `003`–`014`; no `002`). Migrations `000011`–`000013` remain unchanged for compatibility (`000014` reuses `bridge_outbound_origins` from `000013` for unkeyed outbound attribution while adding commit-ordered event polling, v2 identity/mention/edit/revoke metadata, and durable `outbound_send_intents`).
 
 Key tables:
 
@@ -353,8 +369,11 @@ Key tables:
 | `message_embeddings` | `embedding vector(384)` per message |
 | `links` | URL/link index extracted from messages |
 | `telemetry_daily` | Daily counters: sent, received, media, links |
-| `telemetry_tool_calls` | Per-tool name, duration_ms, success, error |
+| `telemetry_tool_calls` | Legacy tool calls: `tool_name`, `duration_ms`, `success`, `error_msg` |
 | `watermarks` | Per-chat `last_seen` for `check_triggers` |
+| `event_feed_head` | Singleton commit-ordered sequence head, retention floor, and cursor secret |
+| `bridge_events` | Append-only commit-ordered feed (`message.*`, `enrichment.transcription`) |
+| `outbound_send_intents` | Durable keyed send intents for idempotency and echo/receipt reconciliation |
 
 ### Embedder (L3)
 
@@ -480,7 +499,7 @@ Dashboard env vars:
 
 ### Telemetry Tables
 
-The MCP server's `TelemetryMiddleware` records every tool call to `POST /api/telemetry/tool` on the bridge, which writes to PostgreSQL:
+Only `MCP_PROFILE=legacy` registers `TelemetryMiddleware` and attempts a best-effort `POST /api/telemetry/tool` per tool call. Both scoped profiles omit these POSTs. Bridge-side daily counters are separate from MCP tool telemetry:
 
 - `telemetry_daily` — daily rolling counters: `messages_sent`, `messages_received`, `media_downloaded`, `media_sent`, `links_indexed`.
 - `telemetry_tool_calls` — per-call rows: `tool_name`, `duration_ms`, `success`, `error_msg`, `called_at`.

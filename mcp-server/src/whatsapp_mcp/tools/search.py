@@ -17,6 +17,9 @@ import logging
 from typing import TYPE_CHECKING
 
 from fastmcp import Context, FastMCP
+from pydantic import StrictBool
+
+from whatsapp_mcp.models import SearchResponseV2, validate_bridge_response
 
 if TYPE_CHECKING:
     from whatsapp_mcp.bridge_client import BridgeClient
@@ -35,20 +38,18 @@ def register_search_tools(mcp: FastMCP) -> None:
     # semantic_search
     # ------------------------------------------------------------------
 
-    @mcp.tool
+    @mcp.tool(annotations={"readOnlyHint": True})
     async def semantic_search(
         ctx: Context,
         query: str,
         chat_jid: str | None = None,
         sender: str | None = None,
         limit: int = 10,
+        include_metadata: StrictBool = False,
     ) -> str:
         """Search stored WhatsApp messages by relevance to a query.
 
-        Runs the bridge's hybrid search (full-text plus optional vector
-        Reciprocal-Rank-Fusion) over the message store and returns the
-        best-matching messages ranked by score.  Useful for finding a message
-        when only its topic or a few words are remembered.
+        The bridge embeds ``query`` itself when vector search is available and combines vector and full-text results using reciprocal rank fusion. Results are ranked by score.
 
         Args:
             ctx: FastMCP context — provides ``ctx.lifespan_context["bridge"]``.
@@ -56,21 +57,35 @@ def register_search_tools(mcp: FastMCP) -> None:
             chat_jid: Optional JID to restrict the search to a single chat,
                 e.g. ``120363039783372408@g.us`` or
                 ``923001234567@s.whatsapp.net``.
-            sender: Optional sender JID filter.  Forwarded to the bridge for
-                forward-compatibility.
-            limit: Maximum number of results to return.  Defaults to 10; the
-                bridge clamps the effective value to the range 1-100.
+            sender: Optional sender JID filter, not an authorization control.
+            limit: Maximum results (default 10). The bridge uses 20 for
+                nonpositive values and caps results at 100.
+            include_metadata: When ``True``, request ``schema=v2`` and always
+                return a validated JSON ``SearchResponseV2`` envelope.
 
         Returns:
-            JSON string ``{"results": [...], "total": N}`` where each result has
-            ``id``, ``chat_jid``, ``content``, ``timestamp``, ``sender_name``,
-            ``score``, ``snippet``, and ``match_type``.  Returns
-            ``"No matching messages found."`` when nothing matches.
+            When ``include_metadata=False``, JSON string
+            ``{"results": [...], "total": N}`` or
+            ``"No matching messages found."`` when empty.  When
+            ``include_metadata=True``, validated ``SearchResponseV2`` JSON.
         """
         if not query or not query.strip():
             raise RuntimeError("query must be a non-empty search string.")
 
         bridge: BridgeClient = ctx.lifespan_context["bridge"]
+        if include_metadata:
+            result = await bridge.search(
+                query=query,
+                chat_jid=chat_jid,
+                sender=sender,
+                limit=limit,
+                schema="v2",
+            )
+            response = validate_bridge_response(SearchResponseV2, result)
+            return json.dumps(
+                response.model_dump(mode="json", exclude_unset=True)
+            )
+
         result = await bridge.search(
             query=query,
             chat_jid=chat_jid,

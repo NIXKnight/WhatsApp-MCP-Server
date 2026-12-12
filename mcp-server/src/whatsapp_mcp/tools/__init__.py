@@ -1,1 +1,1 @@
-"""WhatsApp MCP tool modules: messages, contacts, groups, media."""
+"""WhatsApp MCP tool modules: messages, events, contacts, groups, media, search."""

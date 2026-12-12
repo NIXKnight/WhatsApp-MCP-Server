@@ -15,11 +15,41 @@ import (
 	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/store"
 )
 
+func extractRouteParam(r *http.Request, name string) (string, error) {
+	val := chi.URLParam(r, name)
+	// chi routes against RawPath when it is present, so the captured parameter
+	// is still escaped in that case. When RawPath is empty, net/url has already
+	// decoded the canonical path and a second PathUnescape would corrupt values
+	// containing a literal percent escape such as "%2F".
+	if r.URL.RawPath != "" {
+		decoded, err := url.PathUnescape(val)
+		if err != nil {
+			return "", err
+		}
+		val = decoded
+	}
+	return val, nil
+}
+
 // ---- GET /api/messages --------------------------------------------------
 
 // ListMessages returns messages with optional filters: chat_jid, sender,
 // after (Unix ms), before (Unix ms), query, search_mode, limit, page.
 func (h *Handler) ListMessages(w http.ResponseWriter, r *http.Request) {
+	isV2, err := wantsSchemaV2(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid schema version", "INVALID_REQUEST")
+		return
+	}
+
+	p, ok := h.requireOperation(w, r, OpMessagesRead)
+	if !ok {
+		return
+	}
+	if !requireAccountScope(w, p, h.currentAccountJID()) {
+		return
+	}
+
 	q := r.URL.Query()
 	limit := intParam(q.Get("limit"), 50, 1, 500)
 	page := intParam(q.Get("page"), 0, 0, 10000)
@@ -39,29 +69,61 @@ func (h *Handler) ListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sender := q.Get("sender")
+	excludeRevoked, err := parseStrictBoolQuery(q.Get("exclude_revoked"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "exclude_revoked must be true or false", "INVALID_REQUEST")
+		return
+	}
 
+	var requested []string
+	if chatJID != "" {
+		requested = []string{chatJID}
+	}
+	effectiveFilter, allowedExpanded, scopeErr := resolveAuthorizedChats(r.Context(), p, requested, h.client)
+	if scopeErr != "" {
+		writeScopeViolation(w, scopeErr)
+		return
+	}
+
+	sender := q.Get("sender")
 	searchMode := q.Get("search_mode")
 	if searchMode == "" {
 		searchMode = "ilike"
 	}
 
 	params := store.QueryMessagesParams{
-		ChatJID:    chatJID,
-		Sender:     sender,
-		After:      after,
-		Before:     before,
-		Query:      q.Get("query"),
-		SearchMode: searchMode,
-		Limit:      limit,
-		Offset:     offset,
+		ChatJID:        chatJID,
+		ChatAliases:    h.expandAliases(r.Context(), chatJID),
+		Sender:         sender,
+		SenderAliases:  h.expandAliases(r.Context(), sender),
+		After:          after,
+		Before:         before,
+		Query:          q.Get("query"),
+		SearchMode:     searchMode,
+		ExcludeRevoked: excludeRevoked,
+		Limit:          limit,
+		Offset:         offset,
+	}
+	if !p.IsTrustedLegacy {
+		params.AccountJID = p.AllowedAccountJID
+		params.AllowedChats = sortedBoolMapKeys(allowedExpanded)
+		if chatJID != "" {
+			params.ChatAliases = effectiveFilter
+		}
 	}
 
 	msgs, err := h.store.ListMessages(params)
 	if err != nil {
-		h.log.Error("list messages", "err", err)
+		h.log.Error("list messages", "error_class", "DB_ERROR")
 		writeError(w, http.StatusInternalServerError, "failed to query messages", "DB_ERROR")
 		return
+	}
+
+	for _, m := range msgs {
+		if code := verifyRecordScope(p, allowedExpanded, m.AccountJID, m.ChatJID, m.ChatAltJID); code != "" {
+			writeScopeViolation(w, code)
+			return
+		}
 	}
 
 	if q.Get("compact") == "true" {
@@ -81,6 +143,17 @@ func (h *Handler) ListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if isV2 {
+		writeJSON(w, http.StatusOK, MessagesResponseV2{
+			SchemaVersion: 2,
+			Messages:      h.toMessageResponsesV2(r.Context(), msgs),
+			Total:         len(msgs),
+			Limit:         limit,
+			Offset:        offset,
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, MessagesResponse{
 		Messages: toMessageResponses(msgs),
 		Total:    len(msgs),
@@ -93,20 +166,22 @@ func (h *Handler) ListMessages(w http.ResponseWriter, r *http.Request) {
 
 // GetMessage returns one message identified by its message ID and actual chat JID.
 func (h *Handler) GetMessage(w http.ResponseWriter, r *http.Request) {
-	messageID := chi.URLParam(r, "id")
-	// chi routes against RawPath when it is present, so the captured parameter
-	// is still escaped in that case. When RawPath is empty, net/url has already
-	// decoded the canonical path and a second PathUnescape would corrupt IDs
-	// containing a literal percent escape such as "%2F".
-	if r.URL.RawPath != "" {
-		decoded, err := url.PathUnescape(messageID)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid message ID", "INVALID_MESSAGE_ID")
-			return
-		}
-		messageID = decoded
+	isV2, err := wantsSchemaV2(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid schema version", "INVALID_REQUEST")
+		return
 	}
-	if messageID == "" {
+
+	p, ok := h.requireOperation(w, r, OpMessagesRead)
+	if !ok {
+		return
+	}
+	if !requireAccountScope(w, p, h.currentAccountJID()) {
+		return
+	}
+
+	messageID, err := extractRouteParam(r, "id")
+	if err != nil || messageID == "" {
 		writeError(w, http.StatusBadRequest, "invalid message ID", "INVALID_MESSAGE_ID")
 		return
 	}
@@ -121,7 +196,13 @@ func (h *Handler) GetMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	message, err := h.store.GetMessageByID(messageID, chatJID)
+	effectiveFilter, allowedExpanded, scopeErr := resolveAuthorizedChats(r.Context(), p, []string{chatJID}, h.client)
+	if scopeErr != "" {
+		writeScopeViolation(w, scopeErr)
+		return
+	}
+
+	message, err := h.store.GetMessageByIDScoped(messageID, chatJID, effectiveFilter)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
@@ -129,6 +210,19 @@ func (h *Handler) GetMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		h.log.Error("get message", "error_class", "DB_ERROR")
 		writeError(w, http.StatusInternalServerError, "failed to get message", "DB_ERROR")
+		return
+	}
+
+	if code := verifyRecordScope(p, allowedExpanded, message.AccountJID, message.ChatJID, message.ChatAltJID); code != "" {
+		writeScopeViolation(w, code)
+		return
+	}
+
+	if isV2 {
+		writeJSON(w, http.StatusOK, MessageResponseV2Envelope{
+			SchemaVersion: 2,
+			Message:       h.toMessageResponseV2(r.Context(), *message),
+		})
 		return
 	}
 
@@ -141,7 +235,26 @@ func (h *Handler) GetMessage(w http.ResponseWriter, r *http.Request) {
 
 // MessageContext returns messages surrounding the specified message.
 func (h *Handler) MessageContext(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	isV2, err := wantsSchemaV2(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid schema version", "INVALID_REQUEST")
+		return
+	}
+
+	p, ok := h.requireOperation(w, r, OpMessagesRead)
+	if !ok {
+		return
+	}
+	if !requireAccountScope(w, p, h.currentAccountJID()) {
+		return
+	}
+
+	id, err := extractRouteParam(r, "id")
+	if err != nil || id == "" {
+		writeError(w, http.StatusBadRequest, "invalid message ID", "INVALID_MESSAGE_ID")
+		return
+	}
+
 	chatJID := r.URL.Query().Get("chat_jid")
 	if chatJID == "" {
 		writeError(w, http.StatusBadRequest, "chat_jid query parameter required", "MISSING_PARAM")
@@ -152,16 +265,40 @@ func (h *Handler) MessageContext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	effectiveFilter, allowedExpanded, scopeErr := resolveAuthorizedChats(r.Context(), p, []string{chatJID}, h.client)
+	if scopeErr != "" {
+		writeScopeViolation(w, scopeErr)
+		return
+	}
+
 	contextSize := intParam(r.URL.Query().Get("context"), 5, 1, 50)
 
-	msgs, err := h.store.GetMessageContext(id, chatJID, contextSize)
+	msgs, err := h.store.GetMessageContextScoped(id, chatJID, effectiveFilter, contextSize)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "message not found", "NOT_FOUND")
 			return
 		}
-		h.log.Error("message context", "err", err)
+		h.log.Error("message context", "error_class", "DB_ERROR")
 		writeError(w, http.StatusInternalServerError, "failed to get message context", "DB_ERROR")
+		return
+	}
+
+	for _, m := range msgs {
+		if code := verifyRecordScope(p, allowedExpanded, m.AccountJID, m.ChatJID, m.ChatAltJID); code != "" {
+			writeScopeViolation(w, code)
+			return
+		}
+	}
+
+	if isV2 {
+		writeJSON(w, http.StatusOK, MessagesResponseV2{
+			SchemaVersion: 2,
+			Messages:      h.toMessageResponsesV2(r.Context(), msgs),
+			Total:         len(msgs),
+			Limit:         contextSize * 2,
+			Offset:        0,
+		})
 		return
 	}
 
@@ -192,7 +329,7 @@ func (h *Handler) SimilarMessages(w http.ResponseWriter, r *http.Request) {
 
 	results, err := h.store.FindSimilarMessages(id, chatJID, limit)
 	if err != nil {
-		h.log.Error("similar messages", "err", err)
+		h.log.Error("similar messages", "error_class", "DB_ERROR")
 		writeError(w, http.StatusInternalServerError, "failed to find similar messages", "DB_ERROR")
 		return
 	}
@@ -246,7 +383,7 @@ func (h *Handler) CheckNewMessages(w http.ResponseWriter, r *http.Request) {
 		msgs, err = h.store.ListMessagesSince(since, chatJID, limit)
 	}
 	if err != nil {
-		h.log.Error("check new messages", "err", err)
+		h.log.Error("check new messages", "error_class", "DB_ERROR")
 		writeError(w, http.StatusInternalServerError, "failed to query messages", "DB_ERROR")
 		return
 	}
@@ -295,7 +432,7 @@ func (h *Handler) CheckTriggers(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.store.CheckTriggersMulti(req.JIDs, filters, limit, req.DryRun)
 	if err != nil {
-		h.log.Error("check triggers", "err", err)
+		h.log.Error("check triggers", "error_class", "DB_ERROR")
 		writeError(w, http.StatusInternalServerError, "failed to check triggers", "DB_ERROR")
 		return
 	}

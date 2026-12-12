@@ -14,8 +14,18 @@ import (
 // message; pass types.EmptyJID when reacting to one's own message. It returns the
 // whatsmeow send response for the reaction message itself.
 func (c *Client) React(ctx context.Context, chat, sender types.JID, targetID types.MessageID, emoji string) (whatsmeow.SendResponse, error) {
-	msg := c.WA.BuildReaction(chat, sender, targetID, emoji)
-	return c.WA.SendMessage(ctx, chat, msg)
+	var msg *waE2E.Message
+	switch {
+	case c == nil:
+		return whatsmeow.SendResponse{}, whatsmeow.ErrClientIsNil
+	case c.transport != nil:
+		msg = c.transport.BuildReaction(chat, sender, targetID, emoji)
+	case c.WA != nil:
+		msg = c.WA.BuildReaction(chat, sender, targetID, emoji)
+	default:
+		return whatsmeow.SendResponse{}, errTransportUnavailable
+	}
+	return c.SendMessage(ctx, chat, msg)
 }
 
 // Edit edits a previously sent message in the given chat, replacing its body
@@ -25,8 +35,18 @@ func (c *Client) Edit(ctx context.Context, chat types.JID, targetID types.Messag
 	newContent := &waE2E.Message{
 		Conversation: proto.String(newText),
 	}
-	msg := c.WA.BuildEdit(chat, targetID, newContent)
-	return c.WA.SendMessage(ctx, chat, msg)
+	var msg *waE2E.Message
+	switch {
+	case c == nil:
+		return whatsmeow.SendResponse{}, whatsmeow.ErrClientIsNil
+	case c.transport != nil:
+		msg = c.transport.BuildEdit(chat, targetID, newContent)
+	case c.WA != nil:
+		msg = c.WA.BuildEdit(chat, targetID, newContent)
+	default:
+		return whatsmeow.SendResponse{}, errTransportUnavailable
+	}
+	return c.SendMessage(ctx, chat, msg)
 }
 
 // Revoke revokes (deletes for everyone) a target message in the given chat.
@@ -35,6 +55,16 @@ func (c *Client) Edit(ctx context.Context, chat types.JID, targetID types.Messag
 // supplying the original sender. It returns the whatsmeow send response for the
 // revoke message.
 func (c *Client) Revoke(ctx context.Context, chat, sender types.JID, targetID types.MessageID) (whatsmeow.SendResponse, error) {
-	msg := c.WA.BuildRevoke(chat, sender, targetID)
-	return c.WA.SendMessage(ctx, chat, msg)
+	var msg *waE2E.Message
+	switch {
+	case c == nil:
+		return whatsmeow.SendResponse{}, whatsmeow.ErrClientIsNil
+	case c.transport != nil:
+		msg = c.transport.BuildRevoke(chat, sender, targetID)
+	case c.WA != nil:
+		msg = c.WA.BuildRevoke(chat, sender, targetID)
+	default:
+		return whatsmeow.SendResponse{}, errTransportUnavailable
+	}
+	return c.SendMessage(ctx, chat, msg)
 }

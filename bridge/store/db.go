@@ -8,6 +8,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/NIXKnight/WhatsApp-MCP-Server/bridge/migrations"
@@ -197,9 +199,191 @@ func runMigrations(databaseURL string) error {
 	return nil
 }
 
+// pgTypeMapPool provides concurrency-safe reuse of pgtype.Map instances
+// (pgtype.Map caches encode plans in unsynchronized maps and must not be
+// shared across goroutines without synchronization).
+var pgTypeMapPool = sync.Pool{
+	New: func() any {
+		return pgtype.NewMap()
+	},
+}
+
+// pgTextArray bridges Go []string with PostgreSQL TEXT[] across pgx/v5/stdlib
+// and generic database/sql drivers (including sqlmock), preserving SQL NULL
+// (nil slice) vs empty array '{}' (non-nil empty slice []string{}).
+type pgTextArray []string
+
+// Dimensions implements pgtype.ArrayGetter so pgx encodes TEXT[] natively.
+func (a pgTextArray) Dimensions() []pgtype.ArrayDimension {
+	if a == nil {
+		return nil
+	}
+	if len(a) == 0 {
+		return []pgtype.ArrayDimension{}
+	}
+	return []pgtype.ArrayDimension{{Length: int32(len(a)), LowerBound: 1}}
+}
+
+// Index implements pgtype.ArrayGetter.
+func (a pgTextArray) Index(i int) any {
+	return a[i]
+}
+
+// IndexType implements pgtype.ArrayGetter.
+func (a pgTextArray) IndexType() any {
+	return ""
+}
+
+// Value implements driver.Valuer for generic database/sql drivers.
+func (a pgTextArray) Value() (driver.Value, error) {
+	if a == nil {
+		return nil, nil
+	}
+	m := pgTypeMapPool.Get().(*pgtype.Map)
+	defer pgTypeMapPool.Put(m)
+	buf, err := m.Encode(pgtype.TextArrayOID, pgtype.TextFormatCode, a, nil)
+	if err != nil {
+		return nil, err
+	}
+	return string(buf), nil
+}
+
+// Scan implements sql.Scanner for pgx/v5/stdlib and generic drivers.
+func (a *pgTextArray) Scan(src any) error {
+	if src == nil {
+		*a = nil
+		return nil
+	}
+	switch v := src.(type) {
+	case []string:
+		if v == nil {
+			*a = nil
+			return nil
+		}
+		out := make([]string, len(v))
+		copy(out, v)
+		*a = out
+		return nil
+	case string:
+		return a.scanText([]byte(v))
+	case []byte:
+		return a.scanText(v)
+	default:
+		return fmt.Errorf("cannot scan %T into pgTextArray", src)
+	}
+}
+
+func (a *pgTextArray) scanText(raw []byte) error {
+	m := pgTypeMapPool.Get().(*pgtype.Map)
+	defer pgTypeMapPool.Put(m)
+	var arr pgtype.Array[string]
+	if err := m.Scan(pgtype.TextArrayOID, pgtype.TextFormatCode, raw, &arr); err != nil {
+		return err
+	}
+	if !arr.Valid {
+		*a = nil
+		return nil
+	}
+	if len(arr.Elements) == 0 {
+		*a = []string{}
+		return nil
+	}
+	*a = arr.Elements
+	return nil
+}
+
+func dedupNonEmpty(primary string, extras ...string) []string {
+	out := make([]string, 0, 1+len(extras))
+	seen := make(map[string]struct{}, 1+len(extras))
+	add := func(v string) {
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	add(primary)
+	for _, e := range extras {
+		add(e)
+	}
+	return out
+}
+
+func cloneNonNilStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneNullableStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// appendBridgeEventTx invokes append_bridge_event inside an existing
+// transaction. To preserve lock ordering across the store and external workers
+// (outbound_send_intents -> chats -> messages -> messages_media ->
+// event_feed_head -> bridge_events), callers must invoke this last in the tx.
+func appendBridgeEventTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	dedupKey string,
+	eventKind string,
+	accountJID string,
+	chatJID string,
+	chatAltJID string,
+	messageID string,
+	messageRevision int,
+	messageTimestamp time.Time,
+	isFromMe bool,
+	originKind string,
+	originCaller string,
+	payloadJSON []byte,
+) (int64, error) {
+	var payload any
+	if len(payloadJSON) > 0 {
+		payload = string(payloadJSON)
+	}
+	var seq int64
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT append_bridge_event($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)`,
+		dedupKey,
+		eventKind,
+		accountJID,
+		chatJID,
+		nullString(chatAltJID),
+		messageID,
+		messageRevision,
+		nullTime(messageTimestamp),
+		isFromMe,
+		originKind,
+		nullString(originCaller),
+		payload,
+	).Scan(&seq)
+	if err != nil {
+		return 0, fmt.Errorf("append bridge event: %w", err)
+	}
+	return seq, nil
+}
+
 // scanMessages scans a *sql.Rows produced by the standard message SELECT
 // column list into MessageRow values. The expected column order is the 17 base
-// message columns, then the snippet column, then the two messages_media
+// message columns, the 19 additive identity/origin/revision/revocation columns
+// from migrations 000013-000014, the snippet column, and the two messages_media
 // transcription columns (transcription, transcribed_at) supplied by the LEFT
 // JOIN in the message queries.
 func scanMessages(rows *sql.Rows) ([]MessageRow, error) {
@@ -208,13 +392,24 @@ func scanMessages(rows *sql.Rows) ([]MessageRow, error) {
 		var m MessageRow
 		var ts sql.NullTime
 		var fileLength sql.NullInt64
+		var mentionedJIDs pgTextArray
+		var capturedAt sql.NullTime
+		var lastEditTSMs sql.NullInt64
+		var editedAt sql.NullTime
+		var revokedAt sql.NullTime
 		var transcribedAt sql.NullTime
 		err := rows.Scan(
 			&m.ID, &m.ChatJID, &m.Sender, &m.SenderName, &m.Content,
 			&ts, &m.IsFromMe, &m.MediaType, &m.Filename, &m.URL,
 			&m.MediaKey, &m.FileSHA256, &m.FileEncSHA256, &fileLength,
-			&m.PushName, &m.QuotedMessageID, &m.QuotedParticipant, &m.Snippet,
-			&m.Transcription, &transcribedAt,
+			&m.PushName, &m.QuotedMessageID, &m.QuotedParticipant,
+			&m.IsBridgeOrigin, &m.AccountJID, &m.ChatAltJID, &m.SenderAltJID,
+			&mentionedJIDs, &m.MentionsKnown, &m.IsForwarded,
+			&m.OriginKind, &m.OriginCaller, &m.OutboundIntentKey,
+			&m.CaptureSource, &capturedAt, &m.Revision,
+			&lastEditTSMs, &editedAt, &m.IsRevoked, &revokedAt,
+			&m.RevokedBy, &m.RevokedActorJID,
+			&m.Snippet, &m.Transcription, &transcribedAt,
 		)
 		if err != nil {
 			return nil, err
@@ -225,8 +420,32 @@ func scanMessages(rows *sql.Rows) ([]MessageRow, error) {
 		if fileLength.Valid {
 			m.FileLength = fileLength.Int64
 		}
+		m.MentionedJIDs = []string(mentionedJIDs)
+		if capturedAt.Valid {
+			m.CapturedAt = capturedAt.Time
+		}
+		if lastEditTSMs.Valid {
+			v := lastEditTSMs.Int64
+			m.LastEditTSMs = &v
+		}
+		if editedAt.Valid {
+			t := editedAt.Time
+			m.EditedAt = &t
+		}
+		if revokedAt.Valid {
+			t := revokedAt.Time
+			m.RevokedAt = &t
+		}
 		if transcribedAt.Valid {
 			m.TranscribedAt = transcribedAt.Time
+		}
+		// Single-message lookups also use this scan path. Never expose a
+		// stale body, derived snippet, or transcription on a tombstone.
+		if m.IsRevoked {
+			m.Content = ""
+			m.Snippet = ""
+			m.Transcription = ""
+			m.TranscribedAt = time.Time{}
 		}
 		msgs = append(msgs, m)
 	}

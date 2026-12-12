@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"reflect"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -64,4 +66,47 @@ func TestWriterCancellationAndClosedAdmission(t *testing.T) {
 	if err := s.submit(func(*sql.Tx) error { return nil }); err == nil {
 		t.Fatal("write admitted after close")
 	}
+}
+
+func TestPGTextArrayNullVsEmptyAndConcurrency(t *testing.T) {
+	// NULL (unknown legacy mentions) must stay nil, while '{}' (inspected empty)
+	// must stay non-nil empty slice []string{}.
+	var nilArr pgTextArray
+	if v, err := nilArr.Value(); err != nil || v != nil {
+		t.Fatalf("nil pgTextArray Value = (%v, %v), want (nil, nil)", v, err)
+	}
+	if err := nilArr.Scan(nil); err != nil || nilArr != nil {
+		t.Fatalf("Scan(nil) = (%#v, %v), want (nil, nil)", nilArr, err)
+	}
+
+	emptyArr := pgTextArray{}
+	if v, err := emptyArr.Value(); err != nil || v != "{}" {
+		t.Fatalf("empty pgTextArray Value = (%v, %v), want ({}, nil)", v, err)
+	}
+	var scannedEmpty pgTextArray
+	if err := scannedEmpty.Scan("{}"); err != nil || scannedEmpty == nil || len(scannedEmpty) != 0 {
+		t.Fatalf("Scan(\"{}\") = (%#v, %v), want non-nil empty slice", scannedEmpty, err)
+	}
+
+	populated := pgTextArray{"123@s.whatsapp.net", "456@lid", `weird,"value"`}
+	val, err := populated.Value()
+	if err != nil {
+		t.Fatalf("populated Value error: %v", err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var dst pgTextArray
+			if err := dst.Scan(val); err != nil {
+				t.Errorf("concurrent Scan failed: %v", err)
+				return
+			}
+			if !reflect.DeepEqual([]string(dst), []string(populated)) {
+				t.Errorf("concurrent Scan = %#v, want %#v", dst, populated)
+			}
+		}()
+	}
+	wg.Wait()
 }
